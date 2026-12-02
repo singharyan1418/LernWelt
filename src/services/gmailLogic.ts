@@ -230,6 +230,7 @@ export function escapeHtmlEntities(value: string): string {
 export function buildRfc2822RawEmail(params: {
   to: string;
   from?: string;
+  replyTo?: string;
   subject: string;
   textBody?: string;
   htmlBody?: string;
@@ -242,6 +243,9 @@ export function buildRfc2822RawEmail(params: {
 
   if (params.from) {
     headers.push(`From: ${sanitizeHeaderLine(params.from)}`);
+  }
+  if (params.replyTo) {
+    headers.push(`Reply-To: ${sanitizeHeaderLine(params.replyTo)}`);
   }
   headers.push(`To: ${cleanTo}`);
   headers.push(`Subject: ${encodedSubject}`);

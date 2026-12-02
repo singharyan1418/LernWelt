@@ -28,7 +28,7 @@ import {
   countUnreadNotifications,
   INITIAL_PARTNER_REQUESTS
 } from './services/notificationService';
-import { signOutFromGmail } from './services/gmailService';
+import { getGmailAccessToken, signInToGmail, signOutFromGmail } from './services/gmailService';
 import { realtimePresence, IncomingCallEvent, OnlineUser } from './services/realtimePresence';
 import { initializeRealUserStreak, performDailyCheckIn, recordDrillCompletion } from './services/streakService';
 import {
@@ -48,6 +48,8 @@ import {
   resolveRoomFromId
 } from './services/roomSessionUtils';
 import {
+  TeacherApplicationInput,
+  TeacherApplicationSubmitResult,
   buildTeacherClassroomRoom,
   mergePersonalTeachers,
   mergeTeacherBookings,
@@ -671,6 +673,8 @@ export default function App() {
     userProfile.streak?.totalXp,
     userProfile.streak?.todayCompleted,
     userProfile.streak?.todayDrillsCompleted,
+    userProfile.streak?.featuredRewardId,
+    userProfile.streak?.unlockedRewards?.map((r) => `${r.id}:${r.claimed ? 1 : 0}`).join(','),
     vocabulary.length
   ]);
 
@@ -1703,25 +1707,74 @@ export default function App() {
     showToast(t('toast.cancelledBooking', userProfile.nativeLanguage));
   };
 
-  const handleRegisterPersonalTeacher = async (teacher: PersonalTeacher) => {
-    const classroomRoom = buildTeacherClassroomRoom(teacher);
-    setPersonalTeachers((prev) => mergePersonalTeachers(prev, teacher));
+  const handleSubmitTeacherApplication = async (
+    input: TeacherApplicationInput
+  ): Promise<TeacherApplicationSubmitResult> => {
+    const token = getGmailAccessToken();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
 
-    try {
-      const res = await fetch('/api/teachers', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ teacher, classroomRoom })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.teacher) {
-          setPersonalTeachers((prev) => mergePersonalTeachers(prev, data.teacher));
-        }
+    const res = await fetch('/api/teachers/applications', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        ...input,
+        applicantUserId: userProfile.id
+      })
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || 'Could not send teacher application right now.');
+    }
+
+    const result = data as TeacherApplicationSubmitResult;
+    showToast(
+      t(
+        result.emailDelivery?.sent ? 'toast.teacherApplicationSent' : 'toast.teacherApplicationSaved',
+        userProfile.nativeLanguage
+      )
+    );
+    return result;
+  };
+
+  const handleSendTeacherApplicationViaGmail = async (
+    applicationId: string
+  ): Promise<TeacherApplicationSubmitResult> => {
+    let token = getGmailAccessToken();
+    if (!token) {
+      const authResult = await signInToGmail();
+      token = authResult.accessToken;
+    }
+
+    let res = await fetch(`/api/teachers/applications/${encodeURIComponent(applicationId)}/send-gmail`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
       }
-    } catch {}
+    });
 
-    showToast(t('toast.teacherLive', userProfile.nativeLanguage, { name: teacher.name }));
+    if (res.status === 401) {
+      const refreshed = await signInToGmail();
+      res = await fetch(`/api/teachers/applications/${encodeURIComponent(applicationId)}/send-gmail`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${refreshed.accessToken}`
+        }
+      });
+    }
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || 'Could not send email via Gmail.');
+    }
+
+    showToast(t('toast.teacherApplicationSent', userProfile.nativeLanguage));
+    return data as TeacherApplicationSubmitResult;
   };
 
   const handleCheckInToday = () => {
@@ -2159,7 +2212,8 @@ export default function App() {
             onStartLessonWithTeacher={handleStartLessonWithTeacher}
             onBookTeacherSession={handleBookTeacherSession}
             onCancelBooking={handleCancelTeacherBooking}
-            onRegisterTeacher={handleRegisterPersonalTeacher}
+            onSubmitTeacherApplication={handleSubmitTeacherApplication}
+            onSendApplicationViaGmail={handleSendTeacherApplicationViaGmail}
           />
         )}
 

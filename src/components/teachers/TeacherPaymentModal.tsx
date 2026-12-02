@@ -1,7 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import {
-  CalendarCheck,
-  CheckCircle2,
   Lock,
   QrCode,
   X
@@ -14,8 +12,6 @@ import {
 import {
   PAYMENT_QR_IMAGE_URL,
   TEACHER_ACCESS_PRICE_INR,
-  addOneMonthFromDate,
-  formatTeacherPassDate,
   validateTeacherPaymentInput
 } from '../../services/teacherAccessService';
 import { t } from '../../services/uiLocalization';
@@ -34,19 +30,9 @@ export const TeacherPaymentModal: React.FC<TeacherPaymentModalProps> = ({
   onPaymentSuccess
 }) => {
   const uiLang = userProfile.nativeLanguage;
-  const [qrConfirmed, setQrConfirmed] = useState<boolean>(false);
   const [transactionReference, setTransactionReference] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
-
-  const previewDates = useMemo(() => {
-    const startMs = Date.now();
-    const endMs = addOneMonthFromDate(startMs);
-    return {
-      startDate: formatTeacherPassDate(startMs, uiLang),
-      endDate: formatTeacherPassDate(endMs, uiLang)
-    };
-  }, [uiLang]);
 
   const teacherDisplayName = targetTeacher?.name || 'this teacher';
 
@@ -60,12 +46,12 @@ export const TeacherPaymentModal: React.FC<TeacherPaymentModalProps> = ({
     const check = validateTeacherPaymentInput({
       paymentMethod: 'qr',
       amountInr: TEACHER_ACCESS_PRICE_INR,
-      qrConfirmed,
+      qrConfirmed: true,
       transactionReference
     });
 
     if (!check.valid) {
-      setErrorMsg(check.error || 'Please scan the QR code and confirm your ₹999 payment.');
+      setErrorMsg(check.error || 'Please enter a valid UPI transaction reference or try again.');
       return;
     }
 
@@ -84,7 +70,7 @@ export const TeacherPaymentModal: React.FC<TeacherPaymentModalProps> = ({
           userEmail: userProfile.email,
           paymentMethod: 'qr',
           amountInr: TEACHER_ACCESS_PRICE_INR,
-          qrConfirmed,
+          qrConfirmed: true,
           transactionReference: transactionReference.trim()
         })
       });
@@ -141,47 +127,6 @@ export const TeacherPaymentModal: React.FC<TeacherPaymentModalProps> = ({
           </button>
         </div>
 
-        {/* Plan & 1-Month Validity Summary */}
-        <div className="rounded-xl bg-slate-50 dark:bg-[#10151D] border border-slate-200 dark:border-[#293342] p-3.5 space-y-2">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <p className="text-xs font-semibold text-slate-900 dark:text-[#F0F2F5]">
-                {t('teachers.payModalPriceLabel', uiLang, { name: teacherDisplayName })}
-              </p>
-              <p className="text-[11px] text-slate-600 dark:text-[#9BA6B2] mt-0.5 flex items-center gap-1.5">
-                <CalendarCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <span>
-                  {t('teachers.payModalDuration', uiLang, {
-                    startDate: previewDates.startDate,
-                    endDate: previewDates.endDate
-                  })}
-                </span>
-              </p>
-            </div>
-            <div className="text-right shrink-0">
-              <span className="text-lg font-bold text-slate-900 dark:text-[#F0F2F5] tabular-nums">
-                {t('teachers.payModalPriceValue', uiLang)}
-              </span>
-              <span className="block text-[11px] text-slate-500 dark:text-[#9BA6B2]">/ 1 month</span>
-            </div>
-          </div>
-
-          <ul className="space-y-1 pt-2 border-t border-slate-200 dark:border-[#293342] text-[11px] text-slate-700 dark:text-[#CBD5E1]">
-            <li className="flex items-center gap-2">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-              <span>{t('teachers.payModalIncludes1', uiLang, { name: teacherDisplayName })}</span>
-            </li>
-            <li className="flex items-center gap-2">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-              <span>{t('teachers.payModalIncludes2', uiLang, { name: teacherDisplayName })}</span>
-            </li>
-            <li className="flex items-center gap-2">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-              <span>{t('teachers.payModalIncludes3', uiLang, { name: teacherDisplayName })}</span>
-            </li>
-          </ul>
-        </div>
-
         {/* QR-Only Payment Form */}
         <form onSubmit={handleSubmit} noValidate className="space-y-3 text-xs">
           {errorMsg && (
@@ -234,22 +179,6 @@ export const TeacherPaymentModal: React.FC<TeacherPaymentModalProps> = ({
               className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2 text-slate-900 dark:text-[#F0F2F5] placeholder-slate-400 dark:placeholder-[#9BA6B2] focus:outline-none focus:border-[#6485F5] transition-colors"
             />
           </div>
-
-          <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-slate-50 dark:bg-[#10151D] border border-slate-200 dark:border-[#293342] cursor-pointer select-none">
-            <input
-              id="teacher-pay-qr-confirm"
-              type="checkbox"
-              checked={qrConfirmed}
-              onChange={(e) => {
-                setQrConfirmed(e.target.checked);
-                if (errorMsg) setErrorMsg(null);
-              }}
-              className="mt-0.5 w-4 h-4 rounded border-slate-300 dark:border-[#293342] text-[#6485F5] focus:ring-[#6485F5] cursor-pointer shrink-0"
-            />
-            <span className="text-xs text-slate-800 dark:text-[#F0F2F5] font-medium leading-snug">
-              {t('teachers.payQrConfirmLabel', uiLang)}
-            </span>
-          </label>
 
           <div className="flex items-center justify-end gap-2 pt-2">
             <button

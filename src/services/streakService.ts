@@ -1,4 +1,5 @@
 import { StreakDayRecord, StreakMilestone, UserStreak } from '../types';
+import { syncStreakRewards } from './streakRewardsService';
 
 export const MINIMUM_DAILY_GOAL_MINUTES = 30;
 
@@ -194,6 +195,13 @@ export function initializeRealUserStreak(
     existingTodayRecord?.xpEarned ?? (todayCompleted ? 50 : 0)
   );
 
+  const syncedRewards = syncStreakRewards({
+    streakDays,
+    bestStreak,
+    existingRewards: existing?.unlockedRewards,
+    featuredRewardId: existing?.featuredRewardId
+  });
+
   return {
     streakDays,
     bestStreak,
@@ -210,7 +218,9 @@ export function initializeRealUserStreak(
     dailyDrillGoal: rawDailyDrillGoal,
     dailyBadgeUnlocked: dailyBadgeUnlocked || todayDrillsCompleted >= rawDailyDrillGoal,
     weeklyHistory,
-    milestones
+    milestones,
+    unlockedRewards: syncedRewards.unlockedRewards,
+    featuredRewardId: syncedRewards.featuredRewardId
   };
 }
 
@@ -270,6 +280,13 @@ export function recordDrillCompletion(
     return item;
   });
 
+  const syncedRewards = syncStreakRewards({
+    streakDays: nextStreakDays,
+    bestStreak: nextBestStreak,
+    existingRewards: current.unlockedRewards,
+    featuredRewardId: current.featuredRewardId
+  });
+
   const updatedStreak: UserStreak = {
     ...current,
     streakDays: nextStreakDays,
@@ -283,7 +300,9 @@ export function recordDrillCompletion(
     dailyDrillGoal,
     dailyBadgeUnlocked: current.dailyBadgeUnlocked || nextDrills >= dailyDrillGoal,
     weeklyHistory: updatedWeekly,
-    milestones: nextMilestones
+    milestones: nextMilestones,
+    unlockedRewards: syncedRewards.unlockedRewards,
+    featuredRewardId: syncedRewards.featuredRewardId
   };
 
   return {
@@ -355,6 +374,13 @@ export function performDailyCheckIn(current: UserStreak, referenceDate?: Date): 
     return item;
   });
 
+  const syncedRewards = syncStreakRewards({
+    streakDays: nextDays,
+    bestStreak,
+    existingRewards: current.unlockedRewards,
+    featuredRewardId: current.featuredRewardId
+  });
+
   return {
     ...current,
     streakDays: nextDays,
@@ -366,7 +392,9 @@ export function performDailyCheckIn(current: UserStreak, referenceDate?: Date): 
     totalXp: (current.totalXp || 0) + 50,
     todayMinutes: current.todayMinutes || 0,
     weeklyHistory: updatedWeekly,
-    milestones: updatedMilestones
+    milestones: updatedMilestones,
+    unlockedRewards: syncedRewards.unlockedRewards,
+    featuredRewardId: syncedRewards.featuredRewardId
   };
 }
 

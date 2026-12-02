@@ -50,7 +50,13 @@ import {
   upsertTeacherAccessPass,
   validateTeacherPaymentInput
 } from '../services/teacherAccessService';
-import { TeacherAccessPass } from '../types';
+import {
+  TEACHER_APPLICATION_RECIPIENT_EMAIL,
+  TeacherApplicationRecord,
+  buildTeacherApplicationEmailPayload,
+  validateTeacherApplicationInput
+} from '../services/personalTeacherService';
+import { TeacherAccessPass, TeacherSpecialty } from '../types';
 import { AuthRequest, requireAuth } from '../middleware/auth.ts';
 import {
   getOrCreateUser,
@@ -1827,6 +1833,141 @@ const customTeachers = new Map<string, any>();
 const teacherBookings = new Map<string, any>();
 const TEACHER_ACCESS_PERSIST_PATH = path.resolve(process.cwd(), '.data', 'teacher-access-passes.json');
 const teacherAccessPasses = new Map<string, TeacherAccessPass[]>();
+const TEACHER_APPLICATIONS_PERSIST_PATH = path.resolve(process.cwd(), '.data', 'teacher-applications.json');
+const teacherApplications = new Map<string, TeacherApplicationRecord>();
+
+function loadPersistedTeacherApplications() {
+  try {
+    if (!fs.existsSync(TEACHER_APPLICATIONS_PERSIST_PATH)) return;
+    const raw = fs.readFileSync(TEACHER_APPLICATIONS_PERSIST_PATH, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      for (const appRecord of parsed) {
+        if (appRecord && typeof appRecord.id === 'string') {
+          teacherApplications.set(appRecord.id, appRecord);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[LernWelt Server] Could not load persisted teacher applications:', err);
+  }
+}
+
+function savePersistedTeacherApplications() {
+  try {
+    fs.mkdirSync(path.dirname(TEACHER_APPLICATIONS_PERSIST_PATH), { recursive: true });
+    const items = Array.from(teacherApplications.values()).sort((a, b) => (b.submittedAt || 0) - (a.submittedAt || 0));
+    fs.writeFileSync(TEACHER_APPLICATIONS_PERSIST_PATH, JSON.stringify(items, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('[LernWelt Server] Could not save teacher applications:', err);
+  }
+}
+
+async function dispatchTeacherApplicationEmail(params: {
+  bearerToken: string | null;
+  application: TeacherApplicationRecord;
+}): Promise<{
+  sent: boolean;
+  channel: 'gmail-api' | 'smtp-email' | 'queued-review';
+  recipientEmail: string;
+  mailtoHref: string;
+  error?: string;
+}> {
+  const built = buildTeacherApplicationEmailPayload(params.application);
+  let lastError: string | undefined;
+
+  if (params.bearerToken) {
+    try {
+      const profileRes = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
+        headers: { Authorization: `Bearer ${params.bearerToken}` }
+      });
+
+      if (profileRes.status === 401) {
+        const rawErr = await profileRes.text().catch(() => '');
+        const classified = classifyGmailApiError(profileRes.status, rawErr);
+        lastError = classified.message;
+        console.warn('[LernWelt Teacher Application] Gmail auth expired:', classified.message);
+      } else {
+        let senderEmail: string | undefined;
+        if (profileRes.ok) {
+          const profileJson: any = await profileRes.json();
+          if (typeof profileJson?.emailAddress === 'string') {
+            senderEmail = profileJson.emailAddress;
+          }
+        }
+        const gmailBuilt = buildTeacherApplicationEmailPayload(params.application, senderEmail);
+        const sendRes = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${params.bearerToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ raw: gmailBuilt.rawBase64Url })
+        });
+
+        if (sendRes.ok) {
+          return {
+            sent: true,
+            channel: 'gmail-api',
+            recipientEmail: TEACHER_APPLICATION_RECIPIENT_EMAIL,
+            mailtoHref: gmailBuilt.mailtoHref
+          };
+        }
+        const errBody = await sendRes.text();
+        const classified = classifyGmailApiError(sendRes.status, errBody);
+        lastError = classified.message;
+        console.warn('[LernWelt Teacher Application] Gmail send failed:', classified.message);
+      }
+    } catch (err: any) {
+      lastError = err?.message || 'Network error calling Gmail API.';
+      console.warn('[LernWelt Teacher Application] Gmail network error:', lastError);
+    }
+  }
+
+  const resendKey = process.env.RESEND_API_KEY;
+  if (resendKey && resendKey !== 'MY_RESEND_API_KEY') {
+    try {
+      const fromEmail = process.env.OTP_FROM_EMAIL || 'LernWelt Applications <onboarding@resend.dev>';
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          from: fromEmail,
+          to: [TEACHER_APPLICATION_RECIPIENT_EMAIL],
+          reply_to: params.application.applicantEmail,
+          subject: built.subject,
+          text: built.textBody,
+          html: built.htmlBody
+        })
+      });
+      if (response.ok) {
+        return {
+          sent: true,
+          channel: 'smtp-email',
+          recipientEmail: TEACHER_APPLICATION_RECIPIENT_EMAIL,
+          mailtoHref: built.mailtoHref
+        };
+      }
+      const errText = await response.text().catch(() => '');
+      lastError = errText || `Email relay returned HTTP ${response.status}.`;
+      console.warn('[LernWelt Teacher Application] Resend dispatch error:', response.status, errText);
+    } catch (err: any) {
+      lastError = err?.message || 'External email relay request failed.';
+      console.warn('[LernWelt Teacher Application] External email relay warning:', err);
+    }
+  }
+
+  return {
+    sent: false,
+    channel: 'queued-review',
+    recipientEmail: TEACHER_APPLICATION_RECIPIENT_EMAIL,
+    mailtoHref: built.mailtoHref,
+    ...(lastError ? { error: lastError } : {})
+  };
+}
 
 function loadPersistedTeacherPasses() {
   try {
@@ -1885,6 +2026,7 @@ function resolveTeacherPassesForUser(userId?: string, userEmail?: string): Teach
 }
 
 loadPersistedTeacherPasses();
+loadPersistedTeacherApplications();
 
 const roomSockets = new Map<string, Set<WebSocket>>();
 const socketUsers = new Map<WebSocket, RoomPeerSocketInfo>();
@@ -2285,23 +2427,107 @@ app.get('/api/teachers', (_req: Request, res: Response) => {
   });
 });
 
-app.post('/api/teachers', (req: Request, res: Response) => {
-  const { teacher, classroomRoom } = req.body || {};
-  if (!teacher || !teacher.id || !String(teacher.name || '').trim() || !String(teacher.languageName || '').trim()) {
-    return res.status(400).json({ error: 'Valid personal teacher profile with id, name, and language is required.' });
+app.post('/api/teachers', (_req: Request, res: Response) => {
+  return res.status(403).json({
+    error: `Direct teacher profile publishing is disabled. Submit a teacher application to ${TEACHER_APPLICATION_RECIPIENT_EMAIL} via /api/teachers/applications.`,
+    code: 'DIRECT_TEACHER_PUBLISH_DISABLED',
+    targetEmail: TEACHER_APPLICATION_RECIPIENT_EMAIL
+  });
+});
+
+app.post('/api/teachers/applications', async (req: Request, res: Response) => {
+  const body = req.body || {};
+  const applicationInput = {
+    name: String(body.name || '').trim().slice(0, 120),
+    applicantEmail: String(body.applicantEmail || '').trim().toLowerCase().slice(0, 160),
+    languageName: String(body.languageName || '').trim().slice(0, 80),
+    country: String(body.country || 'Global').trim().slice(0, 80),
+    cefrRange: String(body.cefrRange || 'A1 – C1').trim().slice(0, 40),
+    specialty: (String(body.specialty || 'Conversation & Fluency').trim() as TeacherSpecialty),
+    credentials: String(body.credentials || '').trim().slice(0, 240),
+    lessonFocus: String(body.lessonFocus || '').trim().slice(0, 240),
+    bio: String(body.bio || '').trim().slice(0, 1200),
+    applicantUserId: body.applicantUserId ? String(body.applicantUserId).trim().slice(0, 120) : undefined
+  };
+
+  const check = validateTeacherApplicationInput(applicationInput);
+  if (!check.valid) {
+    return res.status(400).json({
+      error: check.error || 'Please complete all required teacher application fields.'
+    });
   }
 
-  customTeachers.set(teacher.id, teacher);
-  if (classroomRoom && classroomRoom.id) {
-    customRooms.set(classroomRoom.id, classroomRoom);
-  }
+  const record: TeacherApplicationRecord = {
+    id: `tapp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    name: applicationInput.name,
+    applicantEmail: applicationInput.applicantEmail,
+    languageName: applicationInput.languageName,
+    country: applicationInput.country || 'Global',
+    cefrRange: applicationInput.cefrRange || 'A1 – C1',
+    specialty: applicationInput.specialty || 'Conversation & Fluency',
+    credentials: applicationInput.credentials,
+    lessonFocus: applicationInput.lessonFocus,
+    bio: applicationInput.bio,
+    applicantUserId: applicationInput.applicantUserId,
+    targetEmail: TEACHER_APPLICATION_RECIPIENT_EMAIL,
+    status: 'pending_review',
+    submittedAt: Date.now()
+  };
 
-  broadcastToAllSockets({
-    type: 'teacher:created',
-    teacher
+  teacherApplications.set(record.id, record);
+  savePersistedTeacherApplications();
+
+  const bearerToken = extractBearerToken(req);
+  const emailDelivery = await dispatchTeacherApplicationEmail({
+    bearerToken,
+    application: record
   });
 
-  return res.json({ success: true, teacher });
+  console.log(
+    `[LernWelt Teacher Application] Recorded ${record.id} from ${record.name} (${record.applicantEmail}) -> ${TEACHER_APPLICATION_RECIPIENT_EMAIL} (channel=${emailDelivery.channel}, sent=${emailDelivery.sent})`
+  );
+
+  return res.json({
+    success: true,
+    application: record,
+    emailDelivery
+  });
+});
+
+app.post('/api/teachers/applications/:applicationId/send-gmail', async (req: Request, res: Response) => {
+  const { applicationId } = req.params;
+  const record = teacherApplications.get(applicationId);
+  if (!record) {
+    return res.status(404).json({ error: 'Teacher application not found.' });
+  }
+
+  const bearerToken = extractBearerToken(req);
+  if (!bearerToken) {
+    return res.status(401).json({ error: 'Please sign in with Google to authorize Gmail sending.' });
+  }
+
+  const emailDelivery = await dispatchTeacherApplicationEmail({
+    bearerToken,
+    application: record
+  });
+
+  if (!emailDelivery.sent) {
+    return res.status(502).json({
+      error: emailDelivery.error || 'Could not send email via Gmail API.',
+      application: record,
+      emailDelivery
+    });
+  }
+
+  console.log(
+    `[LernWelt Teacher Application] Dispatched ${record.id} via ${emailDelivery.channel} -> ${TEACHER_APPLICATION_RECIPIENT_EMAIL}`
+  );
+
+  return res.json({
+    success: true,
+    application: record,
+    emailDelivery
+  });
 });
 
 app.post('/api/teachers/bookings', (req: Request, res: Response) => {

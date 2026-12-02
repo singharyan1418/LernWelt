@@ -45,6 +45,18 @@ export interface StreakDayRecord {
   minutesPracticed: number;
 }
 
+export type StreakRewardTier = 'bronze' | 'gold' | 'diamond';
+
+export type StreakRewardId = 'streak-reward-7' | 'streak-reward-30' | 'streak-reward-100';
+
+export interface StreakRewardRecord {
+  id: StreakRewardId;
+  daysRequired: 7 | 30 | 100;
+  unlockedAt: number;
+  claimed: boolean;
+  claimedAt?: number;
+}
+
 export interface StreakMilestone {
   days: number;
   title: string;
@@ -70,6 +82,8 @@ export interface UserStreak {
   dailyBadgeUnlocked?: boolean;
   weeklyHistory: StreakDayRecord[];
   milestones: StreakMilestone[];
+  unlockedRewards?: StreakRewardRecord[];
+  featuredRewardId?: StreakRewardId | null;
 }
 
 export interface UserProfile {

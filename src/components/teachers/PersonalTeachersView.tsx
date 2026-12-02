@@ -1,12 +1,18 @@
 import React, { useState } from 'react';
 import {
+  AlertCircle,
   ArrowRight,
   Calendar,
   CalendarCheck,
+  Check,
   CheckCircle2,
+  Copy,
+  ExternalLink,
   Lock,
+  Mail,
   Plus,
   Search,
+  Send,
   UserCheck,
   Video,
   X
@@ -21,11 +27,14 @@ import {
 } from '../../types';
 import { createInitialsAvatarDataUri } from '../../data/teacherData';
 import {
+  TEACHER_APPLICATION_RECIPIENT_EMAIL,
+  TeacherApplicationInput,
+  TeacherApplicationSubmitResult,
+  buildTeacherApplicationEmailPayload,
   buildTeacherRoomId,
   filterPersonalTeachers,
-  resolveLanguageMeta,
   validateLessonBookingInput,
-  validateTeacherRegistrationInput
+  validateTeacherApplicationInput
 } from '../../services/personalTeacherService';
 import {
   formatTeacherPassDate,
@@ -526,7 +535,8 @@ interface PersonalTeachersViewProps {
   onStartLessonWithTeacher: (teacher: PersonalTeacher) => void;
   onBookTeacherSession: (booking: TeacherLessonBooking, teacher: PersonalTeacher) => Promise<void> | void;
   onCancelBooking: (bookingId: string) => Promise<void> | void;
-  onRegisterTeacher: (teacher: PersonalTeacher) => Promise<void> | void;
+  onSubmitTeacherApplication: (input: TeacherApplicationInput) => Promise<TeacherApplicationSubmitResult>;
+  onSendApplicationViaGmail?: (applicationId: string) => Promise<TeacherApplicationSubmitResult>;
 }
 
 /**
@@ -543,18 +553,19 @@ export const PersonalTeachersView: React.FC<PersonalTeachersViewProps> = ({
   onStartLessonWithTeacher,
   onBookTeacherSession,
   onCancelBooking,
-  onRegisterTeacher
+  onSubmitTeacherApplication,
+  onSendApplicationViaGmail
 }) => {
   const uiLang = userProfile.nativeLanguage;
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [languageFilter, setLanguageFilter] = useState<string>('all');
   const [specialtyFilter, setSpecialtyFilter] = useState<TeacherSpecialty | 'all'>('all');
-  const [availableNowOnly, setAvailableNowOnly] = useState<boolean>(false);
   const [bookingTeacher, setBookingTeacher] = useState<PersonalTeacher | null>(null);
   const [showRegisterModal, setShowRegisterModal] = useState<boolean>(false);
 
-  // Register as Personal Teacher modal state
+  // Apply as Personal Teacher modal state
   const [regName, setRegName] = useState<string>('');
+  const [regEmail, setRegEmail] = useState<string>(userProfile.email || '');
   const [regLanguage, setRegLanguage] = useState<string>(selectedLanguage.name);
   const [regCountry, setRegCountry] = useState<string>(userProfile.country || 'Global');
   const [regCefrRange, setRegCefrRange] = useState<string>('A1 – C1');
@@ -563,16 +574,21 @@ export const PersonalTeachersView: React.FC<PersonalTeachersViewProps> = ({
   const [regFocus, setRegFocus] = useState<string>('');
   const [regBio, setRegBio] = useState<string>('');
   const [regError, setRegError] = useState<string | null>(null);
+  const [isSubmittingApplication, setIsSubmittingApplication] = useState<boolean>(false);
+  const [isSendingGmail, setIsSendingGmail] = useState<boolean>(false);
+  const [gmailSendError, setGmailSendError] = useState<string | null>(null);
+  const [copiedEmailText, setCopiedEmailText] = useState<boolean>(false);
+  const [applicationResult, setApplicationResult] = useState<TeacherApplicationSubmitResult | null>(null);
+  const regErrorRef = React.useRef<HTMLDivElement | null>(null);
 
   const filteredTeachers = React.useMemo(
     () =>
       filterPersonalTeachers(teachers, {
         search: searchQuery,
         language: languageFilter,
-        specialty: specialtyFilter,
-        availableNowOnly
+        specialty: specialtyFilter
       }),
-    [teachers, searchQuery, languageFilter, specialtyFilter, availableNowOnly]
+    [teachers, searchQuery, languageFilter, specialtyFilter]
   );
 
   const activeBookings = React.useMemo(
@@ -580,56 +596,108 @@ export const PersonalTeachersView: React.FC<PersonalTeachersViewProps> = ({
     [bookings]
   );
 
+  const showValidationError = (msg: string) => {
+    setRegError(msg);
+    requestAnimationFrame(() => {
+      regErrorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  };
+
+  const handleOpenApplicationModal = () => {
+    setRegError(null);
+    setGmailSendError(null);
+    setCopiedEmailText(false);
+    setIsSubmittingApplication(false);
+    setIsSendingGmail(false);
+    setApplicationResult(null);
+    if (!regEmail && userProfile.email) {
+      setRegEmail(userProfile.email);
+    }
+    if (!regCountry && userProfile.country) {
+      setRegCountry(userProfile.country);
+    }
+    setShowRegisterModal(true);
+  };
+
+  const handleCloseApplicationModal = () => {
+    setShowRegisterModal(false);
+    setRegError(null);
+    setGmailSendError(null);
+    setCopiedEmailText(false);
+    setApplicationResult(null);
+  };
+
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const check = validateTeacherRegistrationInput({
-      name: regName,
+    const applicationInput: TeacherApplicationInput = {
+      name: regName.trim(),
+      applicantEmail: regEmail.trim(),
       languageName: regLanguage,
-      credentials: regCredentials,
-      lessonFocus: regFocus,
-      bio: regBio
-    });
+      country: regCountry.trim() || 'Global',
+      cefrRange: regCefrRange,
+      specialty: regSpecialty,
+      credentials: regCredentials.trim(),
+      lessonFocus: regFocus.trim(),
+      bio: regBio.trim(),
+      applicantUserId: userProfile.id
+    };
 
+    const check = validateTeacherApplicationInput(applicationInput);
     if (!check.valid) {
-      setRegError(check.error || 'Please complete all required fields.');
+      showValidationError(check.error || 'Please complete all required fields.');
       return;
     }
 
     setRegError(null);
-    const meta = resolveLanguageMeta(regLanguage);
-    const cleanName = regName.trim();
+    setGmailSendError(null);
+    setIsSubmittingApplication(true);
+    try {
+      const result = await onSubmitTeacherApplication(applicationInput);
+      setApplicationResult(result);
+      setRegName('');
+      setRegCredentials('');
+      setRegFocus('');
+      setRegBio('');
+    } catch (err) {
+      showValidationError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not send your teacher application right now. Please try again.'
+      );
+    } finally {
+      setIsSubmittingApplication(false);
+    }
+  };
 
-    const createdTeacher: PersonalTeacher = {
-      id: `teacher_${meta.code}_${Date.now().toString(36)}`,
-      name: cleanName,
-      avatarUrl: createInitialsAvatarDataUri(cleanName, '#059669'),
-      country: regCountry.trim() || 'Global',
-      flag: meta.flag,
-      languageCode: meta.code,
-      languageName: meta.name,
-      alsoSpeaks: [userProfile.nativeLanguage || 'English'],
-      cefrRange: regCefrRange,
-      specialties: [regSpecialty, 'Conversation & Fluency'].filter(
-        (v, idx, arr) => arr.indexOf(v) === idx
-      ) as TeacherSpecialty[],
-      credentials: regCredentials.trim(),
-      yearsExperience: 5,
-      rating: 5.0,
-      lessonsCompleted: 1,
-      availability: 'Available Now',
-      nextAvailableSlots: ['Today · Flexible', 'Tomorrow · 10:00', 'Tomorrow · 18:00'],
-      bio: regBio.trim(),
-      lessonFocus: regFocus.trim(),
-      accessLabel: '₹999 / Month Pass',
-      isCommunityTeacher: true
-    };
+  const handleSendSavedViaGmail = async () => {
+    if (!applicationResult || !onSendApplicationViaGmail) return;
+    setGmailSendError(null);
+    setIsSendingGmail(true);
+    try {
+      const updated = await onSendApplicationViaGmail(applicationResult.application.id);
+      setApplicationResult(updated);
+    } catch (err) {
+      setGmailSendError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not complete Gmail sign-in or email dispatch. You can also use Open in Email App or Copy Email Text.'
+      );
+    } finally {
+      setIsSendingGmail(false);
+    }
+  };
 
-    await onRegisterTeacher(createdTeacher);
-    setShowRegisterModal(false);
-    setRegName('');
-    setRegCredentials('');
-    setRegFocus('');
-    setRegBio('');
+  const handleCopyApplicationEmail = async () => {
+    if (!applicationResult) return;
+    const payload = buildTeacherApplicationEmailPayload(applicationResult.application);
+    const fullText = `To: ${payload.to}\nSubject: ${payload.subject}\n\n${payload.textBody}`;
+    try {
+      await navigator.clipboard.writeText(fullText);
+      setCopiedEmailText(true);
+      setTimeout(() => setCopiedEmailText(false), 2500);
+    } catch {
+      setGmailSendError('Clipboard access was blocked. Please use Open in Email App instead.');
+    }
   };
 
   const handleJoinTeacherClassroom = (teacher: PersonalTeacher) => {
@@ -666,7 +734,7 @@ export const PersonalTeachersView: React.FC<PersonalTeachersViewProps> = ({
         <div className="flex items-center gap-3 shrink-0">
           <button
             type="button"
-            onClick={() => setShowRegisterModal(true)}
+            onClick={handleOpenApplicationModal}
             className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-slate-100 dark:bg-[#1B2430] hover:bg-slate-200 dark:hover:bg-[#232F3F] border border-slate-300 dark:border-[#293342] text-slate-900 dark:text-[#F0F2F5] font-medium text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0 active:scale-[0.99]"
           >
             <Plus className="w-4 h-4 text-slate-700 dark:text-[#6485F5] shrink-0" />
@@ -811,18 +879,6 @@ export const PersonalTeachersView: React.FC<PersonalTeachersViewProps> = ({
               </select>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setAvailableNowOnly(prev => !prev)}
-              aria-pressed={availableNowOnly}
-              className={`px-3.5 py-2.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                availableNowOnly
-                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40'
-                  : 'bg-slate-100 dark:bg-[#1B2430] text-slate-700 dark:text-[#F0F2F5] border-slate-300 dark:border-[#293342] hover:bg-slate-200 dark:hover:bg-[#232F3F]'
-              }`}
-            >
-              {t('teachers.availableNowOnly', uiLang)}
-            </button>
           </div>
         </div>
 
@@ -869,7 +925,6 @@ export const PersonalTeachersView: React.FC<PersonalTeachersViewProps> = ({
               setSearchQuery('');
               setLanguageFilter('all');
               setSpecialtyFilter('all');
-              setAvailableNowOnly(false);
             }}
             className="px-4 py-2 rounded-lg bg-slate-100 dark:bg-[#1B2430] hover:bg-slate-200 dark:hover:bg-[#232F3F] border border-slate-300 dark:border-[#293342] text-xs font-medium text-slate-900 dark:text-[#F0F2F5] transition-colors cursor-pointer"
           >
@@ -1046,13 +1101,18 @@ export const PersonalTeachersView: React.FC<PersonalTeachersViewProps> = ({
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-[#293342]">
               <div className="flex items-center gap-2">
                 <UserCheck className="w-4 h-4 text-indigo-600 dark:text-[#6485F5] shrink-0" />
-                <h3 id="register-teacher-modal-title" className="font-semibold text-base text-slate-900 dark:text-[#F0F2F5]">
-                  {t('teachers.regModalTitle', uiLang)}
-                </h3>
+                <div>
+                  <h3 id="register-teacher-modal-title" className="font-semibold text-base text-slate-900 dark:text-[#F0F2F5]">
+                    {t('teachers.regModalTitle', uiLang)}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-[#9BA6B2] mt-0.5">
+                    {t('teachers.regModalSub', uiLang)}
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
-                onClick={() => setShowRegisterModal(false)}
+                onClick={handleCloseApplicationModal}
                 className="p-1.5 rounded-lg text-slate-500 dark:text-[#9BA6B2] hover:text-slate-900 dark:hover:text-[#F0F2F5] hover:bg-slate-100 dark:hover:bg-[#1B2430] transition-colors cursor-pointer"
                 aria-label={t('common.close', uiLang)}
               >
@@ -1060,158 +1120,270 @@ export const PersonalTeachersView: React.FC<PersonalTeachersViewProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleRegisterSubmit} noValidate className="space-y-4 text-xs">
-              {regError && (
-                <div
-                  role="alert"
-                  className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs font-medium"
-                >
-                  {regError}
-                </div>
-              )}
+            {applicationResult ? (
+              <div className="space-y-4 text-xs" data-testid="teacher-application-confirmation">
+                {applicationResult.emailDelivery.sent ? (
+                  <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-start gap-3">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                    <div className="space-y-1.5 min-w-0">
+                      <h4 className="font-semibold text-sm text-slate-900 dark:text-[#F0F2F5]">
+                        {t('teachers.applicationSentTitle', uiLang)}
+                      </h4>
+                      <p className="text-slate-700 dark:text-[#C9D1D9] leading-relaxed">
+                        {t('teachers.applicationSentAutoDesc', uiLang, { id: applicationResult.application.id })}
+                      </p>
+                      <p className="text-[11px] text-slate-500 dark:text-[#9BA6B2] font-mono break-all">
+                        {TEACHER_APPLICATION_RECIPIENT_EMAIL} · {applicationResult.application.id}
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-start gap-3">
+                    <AlertCircle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <div className="space-y-1.5 min-w-0">
+                      <h4 className="font-semibold text-sm text-slate-900 dark:text-[#F0F2F5]">
+                        {t('teachers.applicationPendingTitle', uiLang)}
+                      </h4>
+                      <p className="text-slate-700 dark:text-[#C9D1D9] leading-relaxed">
+                        {t('teachers.applicationSentQueuedDesc', uiLang, { id: applicationResult.application.id })}
+                      </p>
+                      {(gmailSendError || applicationResult.emailDelivery.error) && (
+                        <p className="text-[11px] text-rose-700 dark:text-rose-300 font-medium">
+                          {gmailSendError || applicationResult.emailDelivery.error}
+                        </p>
+                      )}
+                      <p className="text-[11px] text-slate-500 dark:text-[#9BA6B2] font-mono break-all">
+                        {TEACHER_APPLICATION_RECIPIENT_EMAIL} · {applicationResult.application.id}
+                      </p>
+                    </div>
+                  </div>
+                )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                  {!applicationResult.emailDelivery.sent && onSendApplicationViaGmail && (
+                    <button
+                      type="button"
+                      onClick={handleSendSavedViaGmail}
+                      disabled={isSendingGmail}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#6485F5] hover:bg-[#7593F7] disabled:opacity-60 text-white font-semibold border border-[#6485F5]/40 transition-colors cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {isSendingGmail
+                          ? t('teachers.sendingViaGmail', uiLang)
+                          : t('teachers.sendViaGmailNow', uiLang)}
+                      </span>
+                    </button>
+                  )}
+                  <a
+                    href={applicationResult.emailDelivery.mailtoHref}
+                    target="_top"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-slate-100 dark:bg-[#1B2430] hover:bg-slate-200 dark:hover:bg-[#232F3F] border border-slate-300 dark:border-[#293342] text-slate-800 dark:text-[#F0F2F5] font-medium transition-colors"
+                  >
+                    <Mail className="w-3.5 h-3.5 text-indigo-600 dark:text-[#6485F5]" />
+                    <span>{t('teachers.openEmailApp', uiLang)}</span>
+                    <ExternalLink className="w-3 h-3 opacity-75" />
+                  </a>
+                  <button
+                    type="button"
+                    onClick={handleCopyApplicationEmail}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-100 dark:bg-[#1B2430] hover:bg-slate-200 dark:hover:bg-[#232F3F] border border-slate-300 dark:border-[#293342] text-slate-800 dark:text-[#F0F2F5] font-medium transition-colors cursor-pointer"
+                  >
+                    {copiedEmailText ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-500" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5 text-slate-500 dark:text-[#9BA6B2]" />
+                    )}
+                    <span>
+                      {copiedEmailText
+                        ? t('teachers.copiedEmailDetails', uiLang)
+                        : t('teachers.copyEmailDetails', uiLang)}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCloseApplicationModal}
+                    className="px-4 py-2 rounded-lg bg-slate-100 dark:bg-[#1B2430] hover:bg-slate-200 dark:hover:bg-[#232F3F] border border-slate-300 dark:border-[#293342] text-slate-800 dark:text-[#F0F2F5] font-semibold transition-colors cursor-pointer"
+                  >
+                    {t('common.close', uiLang)}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleRegisterSubmit} noValidate className="space-y-4 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="reg-teacher-name" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
+                      {t('teachers.regName', uiLang)}
+                    </label>
+                    <input
+                      id="reg-teacher-name"
+                      type="text"
+                      value={regName}
+                      onChange={(e) => setRegName(e.target.value)}
+                      placeholder="e.g. Prof. Elena Rostova"
+                      className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] placeholder-slate-400 dark:placeholder-[#9BA6B2] focus:outline-none focus:border-[#6485F5] transition-colors"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="reg-teacher-email" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
+                      {t('teachers.regEmail', uiLang)}
+                    </label>
+                    <input
+                      id="reg-teacher-email"
+                      type="email"
+                      value={regEmail}
+                      onChange={(e) => setRegEmail(e.target.value)}
+                      placeholder={t('teachers.regEmailPlaceholder', uiLang)}
+                      className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] placeholder-slate-400 dark:placeholder-[#9BA6B2] focus:outline-none focus:border-[#6485F5] transition-colors"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="reg-teacher-lang" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
+                      {t('teachers.regLang', uiLang)}
+                    </label>
+                    <select
+                      id="reg-teacher-lang"
+                      value={regLanguage}
+                      onChange={(e) => setRegLanguage(e.target.value)}
+                      className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] focus:outline-none focus:border-[#6485F5] transition-colors"
+                    >
+                      {supportedLanguages.map(lang => (
+                        <option key={lang.code} value={lang.name} className="bg-white dark:bg-[#161D27] text-slate-900 dark:text-[#F0F2F5]">
+                          {lang.flag} {localizeLanguageName(lang.name, uiLang)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label htmlFor="reg-teacher-country" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
+                      {t('teachers.regCountry', uiLang)}
+                    </label>
+                    <input
+                      id="reg-teacher-country"
+                      type="text"
+                      value={regCountry}
+                      onChange={(e) => setRegCountry(e.target.value)}
+                      placeholder={t('profile.countryPlaceholder', uiLang)}
+                      className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] placeholder-slate-400 dark:placeholder-[#9BA6B2] focus:outline-none focus:border-[#6485F5] transition-colors"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="reg-teacher-cefr" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
+                      {t('teachers.cefrRange', uiLang)}
+                    </label>
+                    <select
+                      id="reg-teacher-cefr"
+                      value={regCefrRange}
+                      onChange={(e) => setRegCefrRange(e.target.value)}
+                      className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] focus:outline-none focus:border-[#6485F5] transition-colors"
+                    >
+                      <option value="A1 – C2" className="bg-white dark:bg-[#161D27] text-slate-900 dark:text-[#F0F2F5]">A1 – C2</option>
+                      <option value="A1 – B2" className="bg-white dark:bg-[#161D27] text-slate-900 dark:text-[#F0F2F5]">A1 – B2</option>
+                      <option value="B1 – C2" className="bg-white dark:bg-[#161D27] text-slate-900 dark:text-[#F0F2F5]">B1 – C2</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label htmlFor="reg-teacher-specialty" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
+                      {t('teachers.regSpecialty', uiLang)}
+                    </label>
+                    <select
+                      id="reg-teacher-specialty"
+                      value={regSpecialty}
+                      onChange={(e) => setRegSpecialty(e.target.value as TeacherSpecialty)}
+                      className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] focus:outline-none focus:border-[#6485F5] transition-colors"
+                    >
+                      {SPECIALTY_OPTIONS.map(spec => (
+                        <option key={spec} value={spec} className="bg-white dark:bg-[#161D27] text-slate-900 dark:text-[#F0F2F5]">
+                          {localizeSpecialty(spec, uiLang)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
                 <div>
-                  <label htmlFor="reg-teacher-name" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
-                    {t('teachers.regName', uiLang)}
+                  <label htmlFor="reg-teacher-credentials" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
+                    {t('teachers.regCredentials', uiLang)}
                   </label>
                   <input
-                    id="reg-teacher-name"
+                    id="reg-teacher-credentials"
                     type="text"
-                    value={regName}
-                    onChange={(e) => setRegName(e.target.value)}
-                    placeholder="e.g. Prof. Elena Rostova"
+                    value={regCredentials}
+                    onChange={(e) => setRegCredentials(e.target.value)}
+                    placeholder="e.g. Goethe / DELE / IELTS · 6 Years Coaching"
                     className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] placeholder-slate-400 dark:placeholder-[#9BA6B2] focus:outline-none focus:border-[#6485F5] transition-colors"
                   />
                 </div>
 
                 <div>
-                  <label htmlFor="reg-teacher-lang" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
-                    {t('teachers.regLang', uiLang)}
-                  </label>
-                  <select
-                    id="reg-teacher-lang"
-                    value={regLanguage}
-                    onChange={(e) => setRegLanguage(e.target.value)}
-                    className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] focus:outline-none focus:border-[#6485F5] transition-colors"
-                  >
-                    {supportedLanguages.map(lang => (
-                      <option key={lang.code} value={lang.name} className="bg-white dark:bg-[#161D27] text-slate-900 dark:text-[#F0F2F5]">
-                        {lang.flag} {localizeLanguageName(lang.name, uiLang)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label htmlFor="reg-teacher-country" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
-                    {t('teachers.regCountry', uiLang)}
+                  <label htmlFor="reg-teacher-focus" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
+                    {t('teachers.regFocus', uiLang)}
                   </label>
                   <input
-                    id="reg-teacher-country"
+                    id="reg-teacher-focus"
                     type="text"
-                    value={regCountry}
-                    onChange={(e) => setRegCountry(e.target.value)}
-                    placeholder={t('profile.countryPlaceholder', uiLang)}
+                    value={regFocus}
+                    onChange={(e) => setRegFocus(e.target.value)}
+                    placeholder={t('teachers.regFocus', uiLang)}
                     className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] placeholder-slate-400 dark:placeholder-[#9BA6B2] focus:outline-none focus:border-[#6485F5] transition-colors"
                   />
                 </div>
 
                 <div>
-                  <label htmlFor="reg-teacher-cefr" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
-                    {t('teachers.cefrRange', uiLang)}
+                  <label htmlFor="reg-teacher-bio" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
+                    {t('teachers.regBio', uiLang)}
                   </label>
-                  <select
-                    id="reg-teacher-cefr"
-                    value={regCefrRange}
-                    onChange={(e) => setRegCefrRange(e.target.value)}
-                    className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] focus:outline-none focus:border-[#6485F5] transition-colors"
-                  >
-                    <option value="A1 – C2" className="bg-white dark:bg-[#161D27] text-slate-900 dark:text-[#F0F2F5]">A1 – C2</option>
-                    <option value="A1 – B2" className="bg-white dark:bg-[#161D27] text-slate-900 dark:text-[#F0F2F5]">A1 – B2</option>
-                    <option value="B1 – C2" className="bg-white dark:bg-[#161D27] text-slate-900 dark:text-[#F0F2F5]">B1 – C2</option>
-                  </select>
+                  <textarea
+                    id="reg-teacher-bio"
+                    rows={3}
+                    value={regBio}
+                    onChange={(e) => setRegBio(e.target.value)}
+                    placeholder={t('teachers.regBio', uiLang)}
+                    className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] placeholder-slate-400 dark:placeholder-[#9BA6B2] focus:outline-none focus:border-[#6485F5] resize-none transition-colors"
+                  />
                 </div>
 
-                <div>
-                  <label htmlFor="reg-teacher-specialty" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
-                    {t('teachers.regSpecialty', uiLang)}
-                  </label>
-                  <select
-                    id="reg-teacher-specialty"
-                    value={regSpecialty}
-                    onChange={(e) => setRegSpecialty(e.target.value as TeacherSpecialty)}
-                    className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] focus:outline-none focus:border-[#6485F5] transition-colors"
+                {regError && (
+                  <div
+                    ref={regErrorRef}
+                    role="alert"
+                    className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs font-medium"
                   >
-                    {SPECIALTY_OPTIONS.map(spec => (
-                      <option key={spec} value={spec} className="bg-white dark:bg-[#161D27] text-slate-900 dark:text-[#F0F2F5]">
-                        {localizeSpecialty(spec, uiLang)}
-                      </option>
-                    ))}
-                  </select>
+                    {regError}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={handleCloseApplicationModal}
+                    className="px-4 py-2 rounded-lg bg-slate-100 dark:bg-[#1B2430] hover:bg-slate-200 dark:hover:bg-[#232F3F] border border-slate-300 dark:border-[#293342] text-slate-800 dark:text-[#F0F2F5] font-medium transition-colors cursor-pointer"
+                  >
+                    {t('common.cancel', uiLang)}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSubmittingApplication}
+                    className="px-5 py-2 rounded-lg bg-[#6485F5] hover:bg-[#7593F7] disabled:opacity-60 text-white font-semibold border border-[#6485F5]/40 shadow-[inset_0_1px_0_0_rgba(255,255,255,0.14),0_1px_2px_rgba(0,0,0,0.45)] transition-colors cursor-pointer"
+                  >
+                    {isSubmittingApplication
+                      ? t('teachers.submittingApplication', uiLang)
+                      : t('teachers.submitApplication', uiLang)}
+                  </button>
                 </div>
-              </div>
-
-              <div>
-                <label htmlFor="reg-teacher-credentials" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
-                  {t('teachers.regCredentials', uiLang)}
-                </label>
-                <input
-                  id="reg-teacher-credentials"
-                  type="text"
-                  value={regCredentials}
-                  onChange={(e) => setRegCredentials(e.target.value)}
-                  placeholder="e.g. Goethe / DELE / IELTS · 6 Years Coaching"
-                  className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] placeholder-slate-400 dark:placeholder-[#9BA6B2] focus:outline-none focus:border-[#6485F5] transition-colors"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="reg-teacher-focus" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
-                  {t('teachers.regFocus', uiLang)}
-                </label>
-                <input
-                  id="reg-teacher-focus"
-                  type="text"
-                  value={regFocus}
-                  onChange={(e) => setRegFocus(e.target.value)}
-                  placeholder={t('teachers.regFocus', uiLang)}
-                  className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] placeholder-slate-400 dark:placeholder-[#9BA6B2] focus:outline-none focus:border-[#6485F5] transition-colors"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="reg-teacher-bio" className="block text-slate-700 dark:text-[#F0F2F5] font-medium mb-1.5">
-                  {t('teachers.regBio', uiLang)}
-                </label>
-                <textarea
-                  id="reg-teacher-bio"
-                  rows={3}
-                  value={regBio}
-                  onChange={(e) => setRegBio(e.target.value)}
-                  placeholder={t('teachers.regBio', uiLang)}
-                  className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3 py-2.5 text-slate-900 dark:text-[#F0F2F5] placeholder-slate-400 dark:placeholder-[#9BA6B2] focus:outline-none focus:border-[#6485F5] resize-none transition-colors"
-                />
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowRegisterModal(false)}
-                  className="px-4 py-2 rounded-lg bg-slate-100 dark:bg-[#1B2430] hover:bg-slate-200 dark:hover:bg-[#232F3F] border border-slate-300 dark:border-[#293342] text-slate-800 dark:text-[#F0F2F5] font-medium transition-colors cursor-pointer"
-                >
-                  {t('common.cancel', uiLang)}
-                </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2 rounded-lg bg-[#6485F5] hover:bg-[#7593F7] text-white font-semibold border border-[#6485F5]/40 shadow-[inset_0_1px_0_0_rgba(255,255,255,0.14),0_1px_2px_rgba(0,0,0,0.45)] transition-colors cursor-pointer"
-                >
-                  {t('teachers.publishProfile', uiLang)}
-                </button>
-              </div>
-            </form>
+              </form>
+            )}
           </div>
         </div>
       )}

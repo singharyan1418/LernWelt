@@ -7,6 +7,9 @@ import {
 } from '../types';
 import { createInitialsAvatarDataUri } from '../data/teacherData';
 import { generateUniqueUserId } from './roomSessionUtils';
+import { buildRfc2822RawEmail, escapeHtmlEntities, sanitizeHeaderLine } from './gmailLogic';
+
+export const TEACHER_APPLICATION_RECIPIENT_EMAIL = 'aryansingh14181418@gmail.com';
 
 export interface TeacherFilterOptions {
   search?: string;
@@ -27,6 +30,43 @@ export interface TeacherRegistrationInput {
   credentials: string;
   bio: string;
   lessonFocus: string;
+}
+
+export interface TeacherApplicationInput extends TeacherRegistrationInput {
+  applicantEmail: string;
+  country?: string;
+  cefrRange?: string;
+  specialty?: TeacherSpecialty;
+  applicantUserId?: string;
+}
+
+export interface TeacherApplicationRecord {
+  id: string;
+  name: string;
+  applicantEmail: string;
+  languageName: string;
+  country: string;
+  cefrRange: string;
+  specialty: TeacherSpecialty;
+  credentials: string;
+  lessonFocus: string;
+  bio: string;
+  applicantUserId?: string;
+  targetEmail: string;
+  status: 'pending_review';
+  submittedAt: number;
+}
+
+export interface TeacherApplicationSubmitResult {
+  success: boolean;
+  application: TeacherApplicationRecord;
+  emailDelivery: {
+    sent: boolean;
+    channel: 'gmail-api' | 'smtp-email' | 'queued-review';
+    recipientEmail: string;
+    mailtoHref: string;
+    error?: string;
+  };
 }
 
 export interface ValidationOutcome {
@@ -301,6 +341,119 @@ export function validateTeacherRegistrationInput(
     };
   }
   return { valid: true };
+}
+
+const APPLICATION_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+/**
+ * Validates a Personal Teacher application sent for admin review to aryansingh14181418@gmail.com.
+ */
+export function validateTeacherApplicationInput(
+  input: TeacherApplicationInput
+): ValidationOutcome {
+  const baseCheck = validateTeacherRegistrationInput(input);
+  if (!baseCheck.valid) {
+    return baseCheck;
+  }
+
+  const cleanEmail = String(input.applicantEmail || '').trim().toLowerCase();
+  if (!cleanEmail || !APPLICATION_EMAIL_REGEX.test(cleanEmail)) {
+    return {
+      valid: false,
+      error: 'Please enter a valid contact email address so your application can be reviewed.'
+    };
+  }
+
+  return { valid: true };
+}
+
+/**
+ * Builds the email payload and mailto fallback link for teacher applications
+ * addressed strictly to aryansingh14181418@gmail.com.
+ */
+export function buildTeacherApplicationEmailPayload(
+  application: TeacherApplicationRecord,
+  senderEmail?: string
+): {
+  to: string;
+  subject: string;
+  textBody: string;
+  htmlBody: string;
+  rawBase64Url: string;
+  mailtoHref: string;
+} {
+  const to = TEACHER_APPLICATION_RECIPIENT_EMAIL;
+  const cleanName = sanitizeHeaderLine(application.name);
+  const cleanLang = sanitizeHeaderLine(application.languageName);
+  const cleanApplicantEmail = sanitizeHeaderLine(application.applicantEmail);
+  const submittedIso = new Date(application.submittedAt || Date.now()).toISOString();
+
+  const subject = `[LernWelt] Personal Teacher Application: ${cleanName} (${cleanLang})`;
+
+  const textBody = [
+    'New Personal Teacher Application (Pending Manual Review)',
+    '======================================================',
+    `Application ID: ${application.id}`,
+    `Applicant Name: ${cleanName}`,
+    `Applicant Email: ${cleanApplicantEmail}`,
+    `User ID: ${application.applicantUserId || 'Guest'}`,
+    `Language to Teach: ${cleanLang}`,
+    `Country / Origin: ${sanitizeHeaderLine(application.country || 'Global')}`,
+    `CEFR Levels: ${sanitizeHeaderLine(application.cefrRange || 'A1 – C1')}`,
+    `Primary Specialty: ${sanitizeHeaderLine(application.specialty || 'Conversation & Fluency')}`,
+    `Credentials / Background: ${application.credentials.trim()}`,
+    `1-on-1 Lesson Focus: ${application.lessonFocus.trim()}`,
+    '',
+    'Introduction for Learners:',
+    application.bio.trim(),
+    '',
+    `Submitted At: ${submittedIso}`,
+    '',
+    'Note: Direct public publishing is disabled. Review and approve manually before listing.'
+  ].join('\n');
+
+  const htmlBody = `<div style="font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#0f172a;color:#f8fafc;border-radius:16px;border:1px solid #1e293b;">
+  <div style="font-size:11px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#818cf8;margin-bottom:8px;">LernWelt · Teacher Application Review</div>
+  <h2 style="margin:0 0 12px;font-size:20px;color:#ffffff;">New Personal Teacher Application</h2>
+  <p style="margin:0 0 18px;color:#cbd5e1;font-size:13px;line-height:1.5;">A user submitted a request to become a Personal Teacher. Direct self-publishing is disabled.</p>
+  <table style="width:100%;border-collapse:collapse;font-size:13px;color:#e2e8f0;">
+    <tr><td style="padding:6px 0;color:#94a3b8;width:165px;">Application ID</td><td style="padding:6px 0;font-family:monospace;">${escapeHtmlEntities(application.id)}</td></tr>
+    <tr><td style="padding:6px 0;color:#94a3b8;">Applicant Name</td><td style="padding:6px 0;"><strong>${escapeHtmlEntities(cleanName)}</strong></td></tr>
+    <tr><td style="padding:6px 0;color:#94a3b8;">Applicant Email</td><td style="padding:6px 0;"><a href="mailto:${escapeHtmlEntities(cleanApplicantEmail)}" style="color:#93c5fd;">${escapeHtmlEntities(cleanApplicantEmail)}</a></td></tr>
+    <tr><td style="padding:6px 0;color:#94a3b8;">Language</td><td style="padding:6px 0;">${escapeHtmlEntities(cleanLang)} (${escapeHtmlEntities(application.cefrRange || 'A1 – C1')})</td></tr>
+    <tr><td style="padding:6px 0;color:#94a3b8;">Country</td><td style="padding:6px 0;">${escapeHtmlEntities(application.country || 'Global')}</td></tr>
+    <tr><td style="padding:6px 0;color:#94a3b8;">Primary Specialty</td><td style="padding:6px 0;">${escapeHtmlEntities(application.specialty || 'Conversation & Fluency')}</td></tr>
+    <tr><td style="padding:6px 0;color:#94a3b8;">Credentials</td><td style="padding:6px 0;">${escapeHtmlEntities(application.credentials)}</td></tr>
+    <tr><td style="padding:6px 0;color:#94a3b8;">1-on-1 Lesson Focus</td><td style="padding:6px 0;">${escapeHtmlEntities(application.lessonFocus)}</td></tr>
+  </table>
+  <div style="margin-top:16px;padding:14px;background:#020617;border:1px solid #1e293b;border-radius:10px;">
+    <div style="font-size:11px;font-weight:700;text-transform:uppercase;color:#94a3b8;margin-bottom:6px;">Short Introduction</div>
+    <p style="margin:0;color:#e2e8f0;font-size:13px;line-height:1.6;">${escapeHtmlEntities(application.bio)}</p>
+  </div>
+  <p style="margin:16px 0 0;color:#64748b;font-size:11px;">Submitted at ${escapeHtmlEntities(submittedIso)}</p>
+</div>`;
+
+  const rawBase64Url = buildRfc2822RawEmail({
+    to,
+    from: senderEmail ? `LernWelt Applications <${sanitizeHeaderLine(senderEmail)}>` : undefined,
+    replyTo: cleanApplicantEmail,
+    subject,
+    textBody,
+    htmlBody
+  });
+
+  const compactMailtoBody =
+    textBody.length > 1200 ? `${textBody.slice(0, 1180)}\n...` : textBody;
+  const mailtoHref = `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(compactMailtoBody)}`;
+
+  return {
+    to,
+    subject,
+    textBody,
+    htmlBody,
+    rawBase64Url,
+    mailtoHref
+  };
 }
 
 /**

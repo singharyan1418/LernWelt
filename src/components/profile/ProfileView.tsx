@@ -25,11 +25,18 @@ import {
   ChevronDown,
   ChevronUp
 } from 'lucide-react';
-import { CEFRLevel, UserProfile, UserStreak } from '../../types';
+import { CEFRLevel, StreakRewardId, UserProfile, UserStreak } from '../../types';
 import { SUPPORTED_LANGUAGES } from '../../data/mockData';
 import { StreakProgressIcon } from '../streak/StreakProgressIcon';
 import { WeeklyPracticeChart } from './WeeklyPracticeChart';
+import { StreakRewardsSection } from './StreakRewardsSection';
+import { StreakRewardBadgeEmblem } from './StreakRewardBadgeEmblem';
 import { initializeRealUserStreak, MINIMUM_DAILY_GOAL_MINUTES } from '../../services/streakService';
+import {
+  claimStreakReward,
+  evaluateStreakRewards,
+  setFeaturedStreakReward
+} from '../../services/streakRewardsService';
 import { formatPracticedDuration } from '../../services/learningStatsService';
 import { AppTheme } from '../../services/themeService';
 import {
@@ -42,6 +49,7 @@ import {
   localizeLanguageName,
   localizeMilestone,
   localizePracticedDuration,
+  localizeStreakReward,
   NATIVE_LANGUAGE_OPTIONS,
   normalizeNativeLanguage,
   persistStoredNativeLanguage,
@@ -156,6 +164,68 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       todayCompleted: false
     }
   );
+  const rewardsEvaluation = evaluateStreakRewards(streak);
+
+  const handleClaimStreakReward = (rewardId: StreakRewardId) => {
+    const res = claimStreakReward(streak, rewardId);
+    if (!res.claimedNow || !res.reward) return;
+
+    onUpdateProfile({
+      streakDays: res.streak.streakDays,
+      streak: res.streak,
+      statsSource: 'real'
+    });
+
+    const loc = localizeStreakReward(
+      res.reward.daysRequired,
+      {
+        tierLabel: res.reward.tierLabel,
+        title: res.reward.title,
+        badgeSubtitle: res.reward.badgeSubtitle,
+        description: res.reward.description,
+        perkLabel: res.reward.perkLabel
+      },
+      uiLang
+    );
+    setStreakFeedback(
+      t('profile.rewardToastClaimed', uiLang, {
+        title: loc.title,
+        xp: res.xpAwarded
+      })
+    );
+    setTimeout(() => setStreakFeedback(null), 4000);
+  };
+
+  const handleToggleFeaturedReward = (rewardId: StreakRewardId) => {
+    const nextFeaturedId = streak.featuredRewardId === rewardId ? null : rewardId;
+    const updatedStreak = setFeaturedStreakReward(streak, nextFeaturedId);
+
+    onUpdateProfile({
+      streakDays: updatedStreak.streakDays,
+      streak: updatedStreak,
+      statsSource: 'real'
+    });
+
+    const targetBadge = rewardsEvaluation.badges.find((b) => b.id === rewardId);
+    if (nextFeaturedId && targetBadge) {
+      const loc = localizeStreakReward(
+        targetBadge.daysRequired,
+        {
+          tierLabel: targetBadge.tierLabel,
+          title: targetBadge.title,
+          badgeSubtitle: targetBadge.badgeSubtitle,
+          description: targetBadge.description,
+          perkLabel: targetBadge.perkLabel
+        },
+        uiLang
+      );
+      setSavedSuccess(t('profile.rewardToastFeatured', uiLang, { title: loc.title }));
+    } else {
+      setSavedSuccess(t('profile.rewardToastUnfeatured', uiLang));
+    }
+    setTimeout(() => setSavedSuccess(null), 3000);
+  };
+
   const basePracticeDuration = formatPracticedDuration(
     userProfile.totalPracticeMinutes,
     userProfile.totalPracticeSeconds
@@ -366,8 +436,37 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <div className="flex-1 text-center sm:text-left space-y-2">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
-                <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
+                <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2.5">
                   <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-[#F1F4FA]">{userProfile.name}</h1>
+                  {rewardsEvaluation.featuredReward && (() => {
+                    const feat = rewardsEvaluation.featuredReward;
+                    const locFeat = localizeStreakReward(
+                      feat.daysRequired,
+                      {
+                        tierLabel: feat.tierLabel,
+                        title: feat.title,
+                        badgeSubtitle: feat.badgeSubtitle,
+                        description: feat.description,
+                        perkLabel: feat.perkLabel
+                      },
+                      uiLang
+                    );
+                    return (
+                      <span
+                        data-testid="profile-header-featured-badge"
+                        className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs font-semibold text-amber-800 dark:text-amber-300"
+                      >
+                        <StreakRewardBadgeEmblem
+                          tier={feat.tier}
+                          daysRequired={feat.daysRequired}
+                          unlocked={true}
+                          size="sm"
+                          className="w-5 h-5"
+                        />
+                        <span>{locFeat.title}</span>
+                      </span>
+                    );
+                  })()}
                 </div>
                 <p className="text-xs text-slate-600 dark:text-[#8E99B2] font-mono mt-0.5">{userProfile.email} • {userProfile.country}</p>
               </div>
@@ -411,173 +510,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </div>
         )}
       </div>
-
-      {/* Appearance / Theme Preference Selector */}
-      <section
-        aria-label={t('profile.appearanceTitle', uiLang)}
-        data-testid="profile-appearance-section"
-        className="bg-white dark:bg-[#0E1422] border border-slate-200 dark:border-[#1D263B] rounded-xl p-6 sm:p-7 space-y-4 shadow-xs dark:shadow-none"
-      >
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-bold text-slate-900 dark:text-[#F1F4FA] tracking-tight">
-              {t('profile.appearanceTitle', uiLang)}
-            </h2>
-            <p className="text-xs text-slate-600 dark:text-[#8E99B2] mt-0.5">
-              {t('profile.appearanceDesc', uiLang)}
-            </p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <button
-            type="button"
-            data-testid="theme-dark-btn"
-            aria-pressed={theme === 'dark'}
-            onClick={() => onChangeTheme?.('dark')}
-            className={`p-4 rounded-xl border text-left transition-all cursor-pointer flex items-start justify-between gap-3 ${
-              theme === 'dark'
-                ? 'bg-[#5C6AE0]/10 dark:bg-[#5C6AE0]/15 border-[#5C6AE0] ring-2 ring-[#5C6AE0]/20'
-                : 'bg-slate-50 dark:bg-[#090E18] border-slate-200 dark:border-[#1D263B] hover:border-slate-300 dark:hover:border-[#283450]'
-            }`}
-          >
-            <div className="flex items-start gap-3 min-w-0">
-              <div className="w-9 h-9 rounded-lg bg-slate-900 text-indigo-300 border border-slate-700 flex items-center justify-center shrink-0">
-                <Moon className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-sm font-semibold text-slate-900 dark:text-[#F1F4FA]">
-                  {t('profile.themeDark', uiLang)}
-                </div>
-                <p className="text-xs text-slate-600 dark:text-[#8E99B2] mt-0.5 leading-relaxed">
-                  {t('profile.themeDarkDesc', uiLang)}
-                </p>
-              </div>
-            </div>
-            {theme === 'dark' && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#5C6AE0] text-white text-[10px] font-semibold shrink-0">
-                <Check className="w-3 h-3" />
-                <span>{t('profile.themeActive', uiLang)}</span>
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            data-testid="theme-light-btn"
-            aria-pressed={theme === 'light'}
-            onClick={() => onChangeTheme?.('light')}
-            className={`p-4 rounded-xl border text-left transition-all cursor-pointer flex items-start justify-between gap-3 ${
-              theme === 'light'
-                ? 'bg-[#5C6AE0]/10 dark:bg-[#5C6AE0]/15 border-[#5C6AE0] ring-2 ring-[#5C6AE0]/20'
-                : 'bg-slate-50 dark:bg-[#090E18] border-slate-200 dark:border-[#1D263B] hover:border-slate-300 dark:hover:border-[#283450]'
-            }`}
-          >
-            <div className="flex items-start gap-3 min-w-0">
-              <div className="w-9 h-9 rounded-lg bg-amber-50 text-amber-600 border border-amber-200 flex items-center justify-center shrink-0">
-                <Sun className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-sm font-semibold text-slate-900 dark:text-[#F1F4FA]">
-                  {t('profile.themeLight', uiLang)}
-                </div>
-                <p className="text-xs text-slate-600 dark:text-[#8E99B2] mt-0.5 leading-relaxed">
-                  {t('profile.themeLightDesc', uiLang)}
-                </p>
-              </div>
-            </div>
-            {theme === 'light' && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#5C6AE0] text-white text-[10px] font-semibold shrink-0">
-                <Check className="w-3 h-3" />
-                <span>{t('profile.themeActive', uiLang)}</span>
-              </span>
-            )}
-          </button>
-        </div>
-      </section>
-
-      {/* Audio Notifications Preference */}
-      <section
-        aria-label={t('profile.audioNotifTitle', uiLang)}
-        data-testid="profile-audio-notifications-section"
-        className="bg-white dark:bg-[#0E1422] border border-slate-200 dark:border-[#1D263B] rounded-xl p-6 sm:p-7 space-y-4 shadow-xs dark:shadow-none"
-      >
-        <div>
-          <h2 className="text-base font-bold text-slate-900 dark:text-[#F1F4FA] tracking-tight">
-            {t('profile.audioNotifTitle', uiLang)}
-          </h2>
-          <p className="text-xs text-slate-600 dark:text-[#8E99B2] mt-0.5">
-            {t('profile.audioNotifDesc', uiLang)}
-          </p>
-        </div>
-
-        <div
-          className={`p-4 rounded-xl border transition-colors flex items-center justify-between gap-4 ${
-            effectiveAudioNotifsEnabled
-              ? 'bg-[#5C6AE0]/8 dark:bg-[#5C6AE0]/12 border-[#5C6AE0]/50'
-              : 'bg-slate-50 dark:bg-[#090E18] border-slate-200 dark:border-[#1D263B]'
-          }`}
-        >
-          <div className="flex items-start gap-3 min-w-0">
-            <div
-              className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 transition-colors ${
-                effectiveAudioNotifsEnabled
-                  ? 'bg-[#5C6AE0]/15 text-[#5C6AE0] dark:text-[#8B97EE] border-[#5C6AE0]/35'
-                  : 'bg-slate-200/70 dark:bg-[#141C2E] text-slate-500 dark:text-[#64708A] border-slate-300 dark:border-[#283450]'
-              }`}
-            >
-              {effectiveAudioNotifsEnabled ? (
-                <Volume2 className="w-4 h-4" />
-              ) : (
-                <VolumeX className="w-4 h-4" />
-              )}
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-sm font-semibold text-slate-900 dark:text-[#F1F4FA]">
-                  {t('profile.audioNotifLabel', uiLang)}
-                </span>
-                <span
-                  data-testid="audio-notifications-status"
-                  className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-semibold ${
-                    effectiveAudioNotifsEnabled
-                      ? 'bg-[#5C6AE0] text-white'
-                      : 'bg-slate-200 dark:bg-[#141C2E] text-slate-600 dark:text-[#8E99B2] border border-slate-300 dark:border-[#283450]'
-                  }`}
-                >
-                  {effectiveAudioNotifsEnabled
-                    ? t('profile.audioNotifEnabled', uiLang)
-                    : t('profile.audioNotifDisabled', uiLang)}
-                </span>
-              </div>
-              <p className="text-xs text-slate-600 dark:text-[#8E99B2] mt-0.5 leading-relaxed">
-                {t('profile.audioNotifDetail', uiLang)}
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            role="switch"
-            aria-checked={effectiveAudioNotifsEnabled}
-            aria-label={t('profile.audioNotifLabel', uiLang)}
-            data-testid="audio-notifications-toggle"
-            onClick={handleToggleAudioNotifications}
-            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5C6AE0] ${
-              effectiveAudioNotifsEnabled
-                ? 'bg-[#5C6AE0] border-[#6A77E8]'
-                : 'bg-slate-300 dark:bg-[#141C2E] border-slate-400/60 dark:border-[#283450]'
-            }`}
-          >
-            <span
-              aria-hidden="true"
-              className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
-                effectiveAudioNotifsEnabled ? 'translate-x-6' : 'translate-x-1'
-              }`}
-            />
-          </button>
-        </div>
-      </section>
 
       {/* Edit Profile Drawer (Direct Save without OTP) */}
       {isEditing && (
@@ -798,6 +730,181 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <p className="text-[10px] text-slate-600 dark:text-[#8E99B2]">{t('profile.statCorrectionsDesc', uiLang)}</p>
         </div>
       </div>
+
+      {/* Prominent Streak Rewards Showcase (7, 30, 100-Day Digital Badges) */}
+      <StreakRewardsSection
+        evaluation={rewardsEvaluation}
+        uiLang={uiLang}
+        onClaimReward={handleClaimStreakReward}
+        onToggleFeatured={handleToggleFeaturedReward}
+      />
+
+      {/* Appearance / Theme Preference Selector */}
+      <section
+        aria-label={t('profile.appearanceTitle', uiLang)}
+        data-testid="profile-appearance-section"
+        className="bg-white dark:bg-[#0E1422] border border-slate-200 dark:border-[#1D263B] rounded-xl p-6 sm:p-7 space-y-4 shadow-xs dark:shadow-none"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold text-slate-900 dark:text-[#F1F4FA] tracking-tight">
+              {t('profile.appearanceTitle', uiLang)}
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-[#8E99B2] mt-0.5">
+              {t('profile.appearanceDesc', uiLang)}
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <button
+            type="button"
+            data-testid="theme-dark-btn"
+            aria-pressed={theme === 'dark'}
+            onClick={() => onChangeTheme?.('dark')}
+            className={`p-4 rounded-xl border text-left transition-all cursor-pointer flex items-start justify-between gap-3 ${
+              theme === 'dark'
+                ? 'bg-[#5C6AE0]/10 dark:bg-[#5C6AE0]/15 border-[#5C6AE0] ring-2 ring-[#5C6AE0]/20'
+                : 'bg-slate-50 dark:bg-[#090E18] border-slate-200 dark:border-[#1D263B] hover:border-slate-300 dark:hover:border-[#283450]'
+            }`}
+          >
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-lg bg-slate-900 text-indigo-300 border border-slate-700 flex items-center justify-center shrink-0">
+                <Moon className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-slate-900 dark:text-[#F1F4FA]">
+                  {t('profile.themeDark', uiLang)}
+                </div>
+                <p className="text-xs text-slate-600 dark:text-[#8E99B2] mt-0.5 leading-relaxed">
+                  {t('profile.themeDarkDesc', uiLang)}
+                </p>
+              </div>
+            </div>
+            {theme === 'dark' && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#5C6AE0] text-white text-[10px] font-semibold shrink-0">
+                <Check className="w-3 h-3" />
+                <span>{t('profile.themeActive', uiLang)}</span>
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="theme-light-btn"
+            aria-pressed={theme === 'light'}
+            onClick={() => onChangeTheme?.('light')}
+            className={`p-4 rounded-xl border text-left transition-all cursor-pointer flex items-start justify-between gap-3 ${
+              theme === 'light'
+                ? 'bg-[#5C6AE0]/10 dark:bg-[#5C6AE0]/15 border-[#5C6AE0] ring-2 ring-[#5C6AE0]/20'
+                : 'bg-slate-50 dark:bg-[#090E18] border-slate-200 dark:border-[#1D263B] hover:border-slate-300 dark:hover:border-[#283450]'
+            }`}
+          >
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-lg bg-amber-50 text-amber-600 border border-amber-200 flex items-center justify-center shrink-0">
+                <Sun className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-slate-900 dark:text-[#F1F4FA]">
+                  {t('profile.themeLight', uiLang)}
+                </div>
+                <p className="text-xs text-slate-600 dark:text-[#8E99B2] mt-0.5 leading-relaxed">
+                  {t('profile.themeLightDesc', uiLang)}
+                </p>
+              </div>
+            </div>
+            {theme === 'light' && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#5C6AE0] text-white text-[10px] font-semibold shrink-0">
+                <Check className="w-3 h-3" />
+                <span>{t('profile.themeActive', uiLang)}</span>
+              </span>
+            )}
+          </button>
+        </div>
+      </section>
+
+      {/* Audio Notifications Preference */}
+      <section
+        aria-label={t('profile.audioNotifTitle', uiLang)}
+        data-testid="profile-audio-notifications-section"
+        className="bg-white dark:bg-[#0E1422] border border-slate-200 dark:border-[#1D263B] rounded-xl p-6 sm:p-7 space-y-4 shadow-xs dark:shadow-none"
+      >
+        <div>
+          <h2 className="text-base font-bold text-slate-900 dark:text-[#F1F4FA] tracking-tight">
+            {t('profile.audioNotifTitle', uiLang)}
+          </h2>
+          <p className="text-xs text-slate-600 dark:text-[#8E99B2] mt-0.5">
+            {t('profile.audioNotifDesc', uiLang)}
+          </p>
+        </div>
+
+        <div
+          className={`p-4 rounded-xl border transition-colors flex items-center justify-between gap-4 ${
+            effectiveAudioNotifsEnabled
+              ? 'bg-[#5C6AE0]/8 dark:bg-[#5C6AE0]/12 border-[#5C6AE0]/50'
+              : 'bg-slate-50 dark:bg-[#090E18] border-slate-200 dark:border-[#1D263B]'
+          }`}
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <div
+              className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 transition-colors ${
+                effectiveAudioNotifsEnabled
+                  ? 'bg-[#5C6AE0]/15 text-[#5C6AE0] dark:text-[#8B97EE] border-[#5C6AE0]/35'
+                  : 'bg-slate-200/70 dark:bg-[#141C2E] text-slate-500 dark:text-[#64708A] border-slate-300 dark:border-[#283450]'
+              }`}
+            >
+              {effectiveAudioNotifsEnabled ? (
+                <Volume2 className="w-4 h-4" />
+              ) : (
+                <VolumeX className="w-4 h-4" />
+              )}
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-sm font-semibold text-slate-900 dark:text-[#F1F4FA]">
+                  {t('profile.audioNotifLabel', uiLang)}
+                </span>
+                <span
+                  data-testid="audio-notifications-status"
+                  className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-semibold ${
+                    effectiveAudioNotifsEnabled
+                      ? 'bg-[#5C6AE0] text-white'
+                      : 'bg-slate-200 dark:bg-[#141C2E] text-slate-600 dark:text-[#8E99B2] border border-slate-300 dark:border-[#283450]'
+                  }`}
+                >
+                  {effectiveAudioNotifsEnabled
+                    ? t('profile.audioNotifEnabled', uiLang)
+                    : t('profile.audioNotifDisabled', uiLang)}
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-[#8E99B2] mt-0.5 leading-relaxed">
+                {t('profile.audioNotifDetail', uiLang)}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={effectiveAudioNotifsEnabled}
+            aria-label={t('profile.audioNotifLabel', uiLang)}
+            data-testid="audio-notifications-toggle"
+            onClick={handleToggleAudioNotifications}
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#5C6AE0] ${
+              effectiveAudioNotifsEnabled
+                ? 'bg-[#5C6AE0] border-[#6A77E8]'
+                : 'bg-slate-300 dark:bg-[#141C2E] border-slate-400/60 dark:border-[#283450]'
+            }`}
+          >
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
+                effectiveAudioNotifsEnabled ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </button>
+        </div>
+      </section>
 
       {/* Weekly Practice Chart Toggle Button & Expandable Recharts Panel */}
       <div className="bg-white dark:bg-[#0E1422] border border-slate-200 dark:border-[#1D263B] rounded-xl p-5 sm:p-6 space-y-5 shadow-xs dark:shadow-none">

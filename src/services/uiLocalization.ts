@@ -391,6 +391,29 @@ const EN_TRANSLATIONS = {
   'profile.milestonesTitle': 'Streak Milestones & Achievement Badges',
   'profile.totalXpEarned': '{xp} Total XP Earned',
   'profile.unlocked': 'Unlocked',
+  'profile.streakRewardsTitle': 'Streak Rewards',
+  'profile.streakRewardsSubtitle': 'Unlock digital achievement badges at 7, 30, and 100-day streaks.',
+  'profile.streakRewardsEarnedCount': '{unlocked} of {total} Unlocked',
+  'profile.rewardNextGoal': 'Next badge: {title} ({remaining}d remaining)',
+  'profile.rewardAllUnlocked': 'All milestone badges unlocked',
+  'profile.rewardLocked': 'Locked',
+  'profile.rewardUnlocked': 'Unlocked',
+  'profile.rewardClaimXp': 'Claim +{xp} XP',
+  'profile.rewardClaimed': 'Reward Claimed',
+  'profile.rewardFeatureBtn': 'Feature on Profile',
+  'profile.rewardFeaturedActive': 'Featured Badge',
+  'profile.rewardInspectBtn': 'View Details',
+  'profile.rewardDaysProgress': '{done} / {goal} days',
+  'profile.rewardDaysRemaining': '{remaining}d to unlock',
+  'profile.rewardUnlockedOn': 'Unlocked {date}',
+  'profile.rewardModalTitle': 'Streak Achievement Badge',
+  'profile.rewardModalRequirement': 'Requirement: {days}-day practice streak',
+  'profile.rewardModalRewardLabel': 'Achievement Reward',
+  'profile.rewardModalFeaturedHint': 'Displayed beside your name in your profile header.',
+  'profile.rewardModalClose': 'Close',
+  'profile.rewardToastClaimed': '{title} claimed! +{xp} XP added to your profile.',
+  'profile.rewardToastFeatured': '{title} is now featured on your profile.',
+  'profile.rewardToastUnfeatured': 'Removed featured badge from your profile header.',
   'profile.targetLanguagesTitle': 'Target Languages & CEFR Levels',
   'profile.addLanguage': 'Add Language',
   'profile.saveLanguages': 'Save Languages',
@@ -692,16 +715,29 @@ const EN_TRANSLATIONS = {
   'teachers.focusArea': 'Lesson Focus Area',
   'teachers.learningGoal': 'Your Learning Goal',
   'teachers.confirmBooking': 'Confirm 1-on-1 Booking',
-  'teachers.regModalTitle': 'Become a Personal Teacher',
-  'teachers.regModalSub': 'Share your expertise in live 1-on-1 video classrooms with learners worldwide.',
+  'teachers.regModalTitle': 'Apply as Personal Teacher',
+  'teachers.regModalSub': 'Profiles are not published directly. Submit your application and it will be sent to aryansingh14181418@gmail.com for review.',
   'teachers.regName': 'Full Name *',
+  'teachers.regEmail': 'Your Email Address *',
+  'teachers.regEmailPlaceholder': 'you@example.com',
   'teachers.regLang': 'Language You Teach',
   'teachers.regCountry': 'Country / Origin',
   'teachers.regSpecialty': 'Primary Specialty',
   'teachers.regCredentials': 'Teaching Certification or Background',
   'teachers.regFocus': '1-on-1 Lesson Focus',
   'teachers.regBio': 'Short Introduction for Learners',
-  'teachers.publishProfile': 'Publish Teacher Profile',
+  'teachers.submitApplication': 'Send Application',
+  'teachers.submittingApplication': 'Sending...',
+  'teachers.applicationNotice': 'Direct profile publishing is disabled. Your request will be sent to aryansingh14181418@gmail.com for manual review before listing.',
+  'teachers.applicationSentTitle': 'Application Emailed for Review',
+  'teachers.applicationSentAutoDesc': 'Your request ({id}) has been submitted and emailed to aryansingh14181418@gmail.com for review.',
+  'teachers.applicationSentQueuedDesc': 'Your request ({id}) was recorded for review by aryansingh14181418@gmail.com. Send it now via Google / Gmail below, or open it in your mail app.',
+  'teachers.applicationPendingTitle': 'Application Saved — Complete Email Delivery',
+  'teachers.sendViaGmailNow': 'Send Now with Gmail',
+  'teachers.sendingViaGmail': 'Sending via Gmail...',
+  'teachers.copyEmailDetails': 'Copy Email Text',
+  'teachers.copiedEmailDetails': 'Copied!',
+  'teachers.openEmailApp': 'Open in Email App',
 
   'events.title': 'My Planned Language Events',
   'events.subtitle': 'Organize live speaking sessions, tutor reviews, and study blocks across your learning week.',
@@ -824,7 +860,8 @@ const EN_TRANSLATIONS = {
   'toast.enteredClassroom': 'Entered 1-on-1 classroom with {name}',
   'toast.bookedTeacher': 'Booked 1-on-1 session with {name} ({slot})',
   'toast.cancelledBooking': 'Cancelled scheduled 1-on-1 session.',
-  'toast.teacherLive': '{name} is now live in Personal Teachers!',
+  'toast.teacherApplicationSent': 'Teacher application emailed to aryansingh14181418@gmail.com for review!',
+  'toast.teacherApplicationSaved': 'Application saved! Click "Send Now with Gmail" or "Open in Email App" to send it to aryansingh14181418@gmail.com.',
   'toast.connectedPartner': 'Connected with {name}! You can now start 1-on-1 audio/video calls.',
   'toast.declinedPartner': 'Connection request removed',
   'toast.enteringLesson': 'Entering lesson session: {title}',
@@ -1233,6 +1270,29 @@ const DE_TRANSLATIONS: Record<UiTranslationKey, string> = {
   'profile.milestonesTitle': 'Meilensteine & Erfolgsabzeichen',
   'profile.totalXpEarned': '{xp} EP insgesamt gesammelt',
   'profile.unlocked': 'Freigeschaltet',
+  'profile.streakRewardsTitle': 'Serien-Belohnungen',
+  'profile.streakRewardsSubtitle': 'Schalte digitale Erfolgsabzeichen bei 7, 30 und 100 Tagen Lernserie frei.',
+  'profile.streakRewardsEarnedCount': '{unlocked} von {total} freigeschaltet',
+  'profile.rewardNextGoal': 'Nächstes Abzeichen: {title} (noch {remaining} T.)',
+  'profile.rewardAllUnlocked': 'Alle Serien-Abzeichen freigeschaltet',
+  'profile.rewardLocked': 'Gesperrt',
+  'profile.rewardUnlocked': 'Freigeschaltet',
+  'profile.rewardClaimXp': '+{xp} EP einlösen',
+  'profile.rewardClaimed': 'Eingelöst',
+  'profile.rewardFeatureBtn': 'Im Profil anheften',
+  'profile.rewardFeaturedActive': 'Angeheftet',
+  'profile.rewardInspectBtn': 'Details ansehen',
+  'profile.rewardDaysProgress': '{done} / {goal} Tage',
+  'profile.rewardDaysRemaining': 'Noch {remaining} T.',
+  'profile.rewardUnlockedOn': 'Freigeschaltet am {date}',
+  'profile.rewardModalTitle': 'Serien-Erfolgsabzeichen',
+  'profile.rewardModalRequirement': 'Anforderung: {days}-Tage-Lernserie',
+  'profile.rewardModalRewardLabel': 'Belohnung',
+  'profile.rewardModalFeaturedHint': 'Wird neben deinem Namen im Profilkopf angezeigt.',
+  'profile.rewardModalClose': 'Schließen',
+  'profile.rewardToastClaimed': '{title} eingelöst! +{xp} EP gutgeschrieben.',
+  'profile.rewardToastFeatured': '{title} wird jetzt in deinem Profil angezeigt.',
+  'profile.rewardToastUnfeatured': 'Angeheftetes Abzeichen aus dem Profilkopf entfernt.',
   'profile.targetLanguagesTitle': 'Lernsprachen & GER-Niveaus',
   'profile.addLanguage': 'Sprache hinzufügen',
   'profile.saveLanguages': 'Sprachen speichern',
@@ -1534,16 +1594,29 @@ const DE_TRANSLATIONS: Record<UiTranslationKey, string> = {
   'teachers.focusArea': 'Schwerpunkt der Stunde',
   'teachers.learningGoal': 'Dein Lernziel',
   'teachers.confirmBooking': '1:1-Buchung bestätigen',
-  'teachers.regModalTitle': 'Persönliche Lehrkraft werden',
-  'teachers.regModalSub': 'Teile dein Wissen in Live-1:1-Videoklassen mit Lernenden weltweit.',
+  'teachers.regModalTitle': 'Als persönliche Lehrkraft bewerben',
+  'teachers.regModalSub': 'Profile werden nicht direkt veröffentlicht. Deine Bewerbung wird zur Prüfung an aryansingh14181418@gmail.com gesendet.',
   'teachers.regName': 'Vollständiger Name *',
+  'teachers.regEmail': 'Deine E-Mail-Adresse *',
+  'teachers.regEmailPlaceholder': 'du@beispiel.de',
   'teachers.regLang': 'Unterrichtssprache',
   'teachers.regCountry': 'Land / Herkunft',
   'teachers.regSpecialty': 'Hauptfachgebiet',
   'teachers.regCredentials': 'Qualifikation oder Erfahrung',
   'teachers.regFocus': 'Fokus im 1:1-Unterricht',
   'teachers.regBio': 'Kurze Vorstellung für Lernende',
-  'teachers.publishProfile': 'Lehrkraft-Profil veröffentlichen',
+  'teachers.submitApplication': 'Bewerbung senden',
+  'teachers.submittingApplication': 'Wird gesendet...',
+  'teachers.applicationNotice': 'Direktes Veröffentlichen ist deaktiviert. Deine Anfrage wird vor einer Freischaltung zur Prüfung an aryansingh14181418@gmail.com gesendet.',
+  'teachers.applicationSentTitle': 'Bewerbung per E-Mail gesendet',
+  'teachers.applicationSentAutoDesc': 'Deine Anfrage ({id}) wurde eingereicht und per E-Mail an aryansingh14181418@gmail.com gesendet.',
+  'teachers.applicationSentQueuedDesc': 'Deine Anfrage ({id}) wurde zur Prüfung durch aryansingh14181418@gmail.com gespeichert. Sende sie jetzt direkt über Google / Gmail oder öffne deine E-Mail-App.',
+  'teachers.applicationPendingTitle': 'Bewerbung gespeichert — E-Mail jetzt senden',
+  'teachers.sendViaGmailNow': 'Jetzt mit Gmail senden',
+  'teachers.sendingViaGmail': 'Wird über Gmail gesendet...',
+  'teachers.copyEmailDetails': 'E-Mail-Text kopieren',
+  'teachers.copiedEmailDetails': 'Kopiert!',
+  'teachers.openEmailApp': 'In E-Mail-App öffnen',
 
   'events.title': 'Meine geplanten Sprach-Events',
   'events.subtitle': 'Plane Live-Sprechstunden, Tutor-Termine und Lernblöcke für deine Woche.',
@@ -1666,7 +1739,8 @@ const DE_TRANSLATIONS: Record<UiTranslationKey, string> = {
   'toast.enteredClassroom': '1:1-Klassenzimmer mit {name} betreten',
   'toast.bookedTeacher': '1:1-Stunde mit {name} gebucht ({slot})',
   'toast.cancelledBooking': 'Geplante 1:1-Stunde storniert.',
-  'toast.teacherLive': '{name} ist jetzt bei Persönliche Lehrkräfte aktiv!',
+  'toast.teacherApplicationSent': 'Lehrkraft-Bewerbung per E-Mail an aryansingh14181418@gmail.com gesendet!',
+  'toast.teacherApplicationSaved': 'Bewerbung gespeichert! Klicke auf „Jetzt mit Gmail senden“ oder „In E-Mail-App öffnen“.',
   'toast.connectedPartner': 'Mit {name} verbunden! Du kannst jetzt 1:1-Audio-/Videoanrufe starten.',
   'toast.declinedPartner': 'Kontaktanfrage entfernt',
   'toast.enteringLesson': 'Trete Unterrichtsstunde bei: {title}',
@@ -2352,6 +2426,54 @@ export function localizeMilestone(
     return DE_MILESTONE_MAP[days];
   }
   return { title, reward };
+}
+
+const DE_STREAK_REWARD_MAP: Record<
+  7 | 30 | 100,
+  { tierLabel: string; title: string; badgeSubtitle: string; description: string; perkLabel: string }
+> = {
+  7: {
+    tierLabel: 'Stufe I · 7-Tage-Serie',
+    title: '7-Tage-Gewohnheits-Emblem',
+    badgeSubtitle: 'Bronze-Flammen-Medaillon',
+    description:
+      'Übe 7 Tage in Folge konsequent, um dein Bronze-Flammen-Abzeichen und einen Serien-Schutzschild zu verdienen.',
+    perkLabel: '+250 EP & 1 Serien-Freeze'
+  },
+  30: {
+    tierLabel: 'Stufe II · 30-Tage-Serie',
+    title: '30-Tage-Sprachfluss-Wappen',
+    badgeSubtitle: 'Goldenes Lorbeer-Wappen',
+    description:
+      'Halte eine 30-tägige Lernserie aufrecht, um das Goldene Lorbeer-Wappen und den 2,0x EP-Multiplikator zu erhalten.',
+    perkLabel: '+1.000 EP & 2,0x Multiplikator'
+  },
+  100: {
+    tierLabel: 'Stufe III · 100-Tage-Serie',
+    title: '100-Tage-Polyglot-Krone',
+    badgeSubtitle: 'Großmeister-Kronensiegel',
+    description:
+      'Erreiche 100 ununterbrochene Lerntage für die begehrte Großmeister-Krone.',
+    perkLabel: '+5.000 EP & Legenden-Siegel'
+  }
+};
+
+export function localizeStreakReward(
+  daysRequired: 7 | 30 | 100,
+  fallback: {
+    tierLabel: string;
+    title: string;
+    badgeSubtitle: string;
+    description: string;
+    perkLabel: string;
+  },
+  nativeLanguage?: string | null
+) {
+  const uiKey = normalizeNativeLanguage(nativeLanguage);
+  if (uiKey === 'German' && DE_STREAK_REWARD_MAP[daysRequired]) {
+    return DE_STREAK_REWARD_MAP[daysRequired];
+  }
+  return fallback;
 }
 
 export function localizeAvailability(raw: string, nativeLanguage?: string | null): string {

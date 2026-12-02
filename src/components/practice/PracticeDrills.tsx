@@ -758,9 +758,6 @@ export const PracticeDrills: React.FC<PracticeDrillsProps> = ({
                 <Sparkles className="w-3.5 h-3.5 text-amber-600 dark:text-amber-300" />
                 <span>{t('drills.infiniteBadge', nativeLanguage, { lang: targetLangDisplay })}</span>
               </span>
-              <span className="text-xs font-mono font-semibold text-slate-700 dark:text-[#F0F2F5] tabular-nums">
-                {t('drills.questionNum', nativeLanguage, { num: safeIndex + 1 })}
-              </span>
             </div>
           )}
         </div>

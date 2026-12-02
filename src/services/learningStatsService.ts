@@ -13,6 +13,7 @@ import {
   initializeRealUserStreak,
   MINIMUM_DAILY_GOAL_MINUTES
 } from './streakService';
+import { syncStreakRewards } from './streakRewardsService';
 
 export interface PersistedLearningStats {
   streak: UserStreak;
@@ -194,6 +195,13 @@ export function accumulateRealPracticeSeconds(
     return item;
   });
 
+  const syncedRewards = syncStreakRewards({
+    streakDays: nextStreakDays,
+    bestStreak: nextBestStreak,
+    existingRewards: currentStreak.unlockedRewards,
+    featuredRewardId: currentStreak.featuredRewardId
+  });
+
   const nextStreak: UserStreak = {
     ...currentStreak,
     streakDays: nextStreakDays,
@@ -206,7 +214,9 @@ export function accumulateRealPracticeSeconds(
     todayMinutes: nextTodayMinutes,
     todaySeconds: nextTodaySeconds,
     weeklyHistory: updatedWeekly,
-    milestones: checkMilestoneUnlocks(nextStreakDays, currentStreak.milestones)
+    milestones: checkMilestoneUnlocks(nextStreakDays, currentStreak.milestones),
+    unlockedRewards: syncedRewards.unlockedRewards,
+    featuredRewardId: syncedRewards.featuredRewardId
   };
 
   return {

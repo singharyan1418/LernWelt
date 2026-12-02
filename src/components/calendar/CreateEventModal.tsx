@@ -14,8 +14,7 @@ import {
   Trash2,
   BookOpen,
   MessageSquare,
-  Award,
-  Video
+  Award
 } from 'lucide-react';
 import { localizeLanguageName, t } from '../../services/uiLocalization';
 
@@ -38,33 +37,6 @@ const CATEGORIES: { id: EventCategory; label: string; icon: any; color: string; 
   { id: 'trivia-games', label: 'Language Trivia', icon: Sparkles, color: 'text-cyan-400 bg-cyan-500/10 border-cyan-500/30', desc: 'Vocabulary games and quiz competition' },
 ];
 
-const PRESETS = [
-  {
-    title: 'Weekend Speaking & Coffee Cafe',
-    category: 'speaking-club' as EventCategory,
-    level: 'B1' as CEFRLevel,
-    duration: 60,
-    topics: ['Weekend routines', 'Favorite local spots', 'Food & cooking habits'],
-    description: 'Casual speaking session to practice conversational flow and storytelling. All accents and learners welcome!'
-  },
-  {
-    title: 'Target Grammar & Common Traps Clinic',
-    category: 'grammar-workshop' as EventCategory,
-    level: 'A2' as CEFRLevel,
-    duration: 45,
-    topics: ['Preposition rules', 'Word order traps', 'Correct pronunciation of tricky phonemes'],
-    description: 'Interactive grammar drill session. We will break down confusing rules and test ourselves with rapid sentence exercises.'
-  },
-  {
-    title: 'Exam Speaking Task Mock Simulation',
-    category: 'exam-prep' as EventCategory,
-    level: 'B2' as CEFRLevel,
-    duration: 60,
-    topics: ['Presentation structure', 'Formal connectors', 'Timed spontaneous response'],
-    description: 'Timed speaking practice structured like official certification oral exams. Get constructive feedback from peers!'
-  }
-];
-
 export const CreateEventModal: React.FC<CreateEventModalProps> = ({
   isOpen,
   onClose,
@@ -83,11 +55,11 @@ export const CreateEventModal: React.FC<CreateEventModalProps> = ({
   const [date, setDate] = useState(initialDate || formatDateKey(new Date()));
   const [startTime, setStartTime] = useState('18:00');
   const [durationMinutes, setDurationMinutes] = useState(60);
-  const [maxAttendees, setMaxAttendees] = useState(12);
+  const maxAttendees = 12;
   const [topicInput, setTopicInput] = useState('');
   const [topics, setTopics] = useState<string[]>(['Spontaneous conversation', 'Pronunciation rhythm', 'Everyday vocabulary']);
   const [colorTheme, setColorTheme] = useState<'indigo' | 'emerald' | 'amber' | 'rose' | 'purple' | 'cyan'>('indigo');
-  const [linkToRoom, setLinkToRoom] = useState(true);
+  const linkToRoom = true;
 
   if (!isOpen) return null;
 
@@ -114,15 +86,6 @@ export const CreateEventModal: React.FC<CreateEventModalProps> = ({
 
   const handleRemoveTopic = (indexToRemove: number) => {
     setTopics(topics.filter((_, i) => i !== indexToRemove));
-  };
-
-  const handleApplyPreset = (preset: typeof PRESETS[0]) => {
-    setTitle(`${currentLangObj.name} ${preset.title}`);
-    setCategory(preset.category);
-    setCefrLevel(preset.level);
-    setDurationMinutes(preset.duration);
-    setTopics(preset.topics);
-    setDescription(preset.description);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -183,7 +146,6 @@ export const CreateEventModal: React.FC<CreateEventModalProps> = ({
                   {t('events.newSessionBadge', uiLang)}
                 </span>
               </h2>
-              <p className="text-xs text-slate-600 dark:text-[#9BA6B2]">{t('events.createSub', uiLang)}</p>
             </div>
           </div>
           <button
@@ -193,24 +155,6 @@ export const CreateEventModal: React.FC<CreateEventModalProps> = ({
           >
             <X className="w-5 h-5" />
           </button>
-        </div>
-
-        {/* Quick Presets */}
-        <div className="px-6 py-2.5 bg-slate-100/80 dark:bg-[#10151D]/80 border-b border-slate-200 dark:border-[#293342] flex items-center gap-2 overflow-x-auto text-xs">
-          <span className="text-slate-600 dark:text-[#9BA6B2] font-medium shrink-0 flex items-center gap-1">
-            <Sparkles className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-            {t('events.quickPresets', uiLang)}
-          </span>
-          {PRESETS.map((p, i) => (
-            <button
-              key={i}
-              type="button"
-              onClick={() => handleApplyPreset(p)}
-              className="px-2.5 py-1 rounded-md bg-white dark:bg-[#1B2430] hover:bg-slate-50 dark:hover:bg-[#232F3F] hover:border-slate-400 dark:hover:border-[#293342] border border-slate-300 dark:border-[#293342] text-slate-700 dark:text-[#F0F2F5] hover:text-slate-900 dark:hover:text-[#F0F2F5] transition-all whitespace-nowrap cursor-pointer text-[11px]"
-            >
-              {p.title}
-            </button>
-          ))}
         </div>
 
         {/* Form */}
@@ -347,50 +291,6 @@ export const CreateEventModal: React.FC<CreateEventModalProps> = ({
                 <option value={75} className="bg-white dark:bg-[#161D27] text-slate-900 dark:text-[#F0F2F5]">75 {t('common.min', uiLang)}</option>
                 <option value={90} className="bg-white dark:bg-[#161D27] text-slate-900 dark:text-[#F0F2F5]">90 {t('common.min', uiLang)}</option>
               </select>
-            </div>
-          </div>
-
-          {/* Max Attendees & Link to Room */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-[#F0F2F5] mb-1.5 flex items-center justify-between">
-                <span className="flex items-center gap-1">
-                  <Users className="w-3.5 h-3.5 text-indigo-600 dark:text-[#6485F5]" />
-                  {t('events.maxParticipants', uiLang)}
-                </span>
-                <span className="text-indigo-600 dark:text-[#6485F5] font-bold tabular-nums">{t('events.peopleCount', uiLang, { count: maxAttendees })}</span>
-              </label>
-              <input
-                type="range"
-                min={2}
-                max={50}
-                value={maxAttendees}
-                onChange={(e) => setMaxAttendees(Number(e.target.value))}
-                className="w-full accent-[#6485F5] cursor-pointer"
-              />
-              <div className="flex justify-between text-[10px] text-slate-500 dark:text-[#9BA6B2] mt-0.5 font-mono tabular-nums">
-                <span>2</span>
-                <span>12</span>
-                <span>50</span>
-              </div>
-            </div>
-
-            <div className="pt-2">
-              <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-slate-50 dark:bg-[#10151D] border border-slate-200 dark:border-[#293342] cursor-pointer hover:border-slate-300 dark:hover:border-[#293342] transition-colors">
-                <input
-                  type="checkbox"
-                  checked={linkToRoom}
-                  onChange={(e) => setLinkToRoom(e.target.checked)}
-                  className="rounded border-slate-300 dark:border-[#293342] text-[#6485F5] focus:ring-[#6485F5] accent-[#6485F5] w-4 h-4 cursor-pointer"
-                />
-                <div className="text-xs">
-                  <span className="font-semibold text-slate-900 dark:text-[#F0F2F5] flex items-center gap-1">
-                    <Video className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                    {t('events.autoLinkRoom', uiLang, { lang: localizeLanguageName(currentLangObj.name, uiLang) })}
-                  </span>
-                  <span className="text-[10px] text-slate-600 dark:text-[#9BA6B2] block">{t('events.autoLinkSub', uiLang)}</span>
-                </div>
-              </label>
             </div>
           </div>
 

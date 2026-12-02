@@ -4,13 +4,16 @@ import { INITIAL_PERSONAL_TEACHERS } from '../data/teacherData';
 import { INITIAL_USER_PROFILE } from '../data/mockData';
 import { TeacherLessonBooking } from '../types';
 import {
+  buildTeacherApplicationEmailPayload,
   buildTeacherClassroomRoom,
   buildTeacherRoomId,
   filterPersonalTeachers,
   mergePersonalTeachers,
   mergeTeacherBookings,
   provisionUniversalUserProfile,
+  TEACHER_APPLICATION_RECIPIENT_EMAIL,
   validateLessonBookingInput,
+  validateTeacherApplicationInput,
   validateTeacherRegistrationInput
 } from './personalTeacherService';
 
@@ -104,6 +107,79 @@ test('validateTeacherRegistrationInput enforces required teacher profile fields'
     }).valid,
     true
   );
+});
+
+test('validateTeacherApplicationInput requires a valid applicant email and builds email targeting aryansingh14181418@gmail.com', () => {
+  assert.equal(
+    validateTeacherApplicationInput({
+      name: 'Sofia Rossi',
+      applicantEmail: 'invalid-email',
+      languageName: 'Italian',
+      credentials: 'DITALS Certified Instructor',
+      lessonFocus: 'Conversational fluency & grammar',
+      bio: 'Native Italian instructor helping learners speak naturally.'
+    }).valid,
+    false
+  );
+
+  assert.equal(
+    validateTeacherApplicationInput({
+      name: 'Sofia Rossi',
+      applicantEmail: 'sofia.rossi@example.com',
+      languageName: 'Italian',
+      credentials: 'DITALS Certified Instructor',
+      lessonFocus: 'Conversational fluency & grammar',
+      bio: 'Native Italian instructor helping learners speak naturally.'
+    }).valid,
+    true
+  );
+
+  const payload = buildTeacherApplicationEmailPayload({
+    id: 'app_123',
+    name: 'Sofia <script>alert(1)</script> Rossi',
+    applicantEmail: 'sofia.rossi@example.com',
+    languageName: 'Italian',
+    country: 'Italy',
+    cefrRange: 'A1 – C1',
+    specialty: 'Conversation & Fluency',
+    credentials: 'DITALS Certified Instructor',
+    lessonFocus: 'Conversational fluency & grammar',
+    bio: 'Native Italian instructor helping learners speak naturally.',
+    applicantUserId: 'usr_99',
+    targetEmail: TEACHER_APPLICATION_RECIPIENT_EMAIL,
+    status: 'pending_review',
+    submittedAt: 1700000000000
+  });
+
+  assert.equal(payload.to, 'aryansingh14181418@gmail.com');
+  assert.ok(payload.subject.includes('Personal Teacher Application'));
+  assert.ok(payload.textBody.includes('sofia.rossi@example.com'));
+  assert.ok(!payload.htmlBody.includes('<script>'));
+  assert.ok(payload.htmlBody.includes('&lt;script&gt;'));
+  assert.ok(payload.mailtoHref.startsWith('mailto:aryansingh14181418%40gmail.com'));
+  const decodedRaw = Buffer.from(
+    payload.rawBase64Url.replace(/-/g, '+').replace(/_/g, '/'),
+    'base64'
+  ).toString('utf8');
+  assert.ok(decodedRaw.includes('Reply-To: sofia.rossi@example.com'));
+
+  const longPayload = buildTeacherApplicationEmailPayload({
+    id: 'app_long',
+    name: 'Sofia Rossi',
+    applicantEmail: 'sofia.rossi@example.com',
+    languageName: 'Italian',
+    country: 'Italy',
+    cefrRange: 'A1 – C1',
+    specialty: 'Conversation & Fluency',
+    credentials: 'DITALS Certified Instructor',
+    lessonFocus: 'Conversational fluency & grammar',
+    bio: 'A'.repeat(2500),
+    targetEmail: TEACHER_APPLICATION_RECIPIENT_EMAIL,
+    status: 'pending_review',
+    submittedAt: 1700000000000
+  });
+  assert.ok(longPayload.textBody.length > 2500);
+  assert.ok(longPayload.mailtoHref.length < 2000);
 });
 
 test('buildTeacherRoomId and buildTeacherClassroomRoom create deterministic 1-on-1 room metadata', () => {

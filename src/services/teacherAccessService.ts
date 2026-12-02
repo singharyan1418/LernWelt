@@ -7,7 +7,7 @@ import {
 export const TEACHER_ACCESS_PRICE_INR = 999;
 export const TEACHER_ACCESS_CURRENCY = 'INR' as const;
 export const TEACHER_ACCESS_STORAGE_PREFIX = 'lernwelt_teacher_access_v2';
-export const PAYMENT_QR_IMAGE_URL = '/assets/aistudio/IMG-20261112-WA0008_8f6d6d86.jpg';
+export const PAYMENT_QR_IMAGE_URL = '/assets/aistudio/payment_qr_only.png';
 
 export interface TeacherPaymentInput {
   paymentMethod: TeacherPaymentMethod;

@@ -134,7 +134,7 @@ describe('teacherAccessService (per-teacher ₹999 QR-only monthly gate)', () =>
 
   it('enforces QR-only payment validation and points to the user QR image', () => {
     const now = Date.UTC(2026, 4, 5, 10, 0, 0);
-    assert.equal(PAYMENT_QR_IMAGE_URL, '/assets/aistudio/IMG-20261112-WA0008_8f6d6d86.jpg');
+    assert.equal(PAYMENT_QR_IMAGE_URL, '/assets/aistudio/payment_qr_only.png');
 
     // Reject wrong amount
     assert.equal(
