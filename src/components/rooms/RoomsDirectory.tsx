@@ -552,10 +552,6 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
                             </div>
                           </div>
                         </div>
-
-                        <p className="text-[11px] text-slate-500 dark:text-[#9BA6B2] mb-4">
-                          {t('rooms.featuresLine', uiLang)}
-                        </p>
                       </div>
 
                       <button
