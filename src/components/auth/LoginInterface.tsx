@@ -16,12 +16,10 @@ import {
   Globe2,
   Sparkles
 } from 'lucide-react';
-import { CEFRLevel, LanguageInfo, UserProfile } from '../../types';
-import { SUPPORTED_LANGUAGES, INITIAL_USER_PROFILE } from '../../data/mockData';
-import { createInitialsAvatarDataUri } from '../../data/teacherData';
-import { signInToGmail } from '../../services/gmailService';
-import { PersistedLearningStats, sanitizeToRealStatsProfile } from '../../services/learningStatsService';
-import { OfficialGoogleSignInButton } from '../common/OfficialGoogleSignInButton';
+import { CEFRLevel, LanguageInfo, LinkedLearnerIdSummary, UserProfile } from '../../types';
+import { SUPPORTED_LANGUAGES } from '../../data/mockData';
+import { PersistedLearningStats } from '../../services/learningStatsService';
+import { buildUserProfileFromVerifiedAccount } from '../../services/authProfileHelper';
 import {
   getStoredNativeLanguage,
   localizeLanguageName,
@@ -83,7 +81,7 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
   const [selectedLevel, setSelectedLevel] = useState<CEFRLevel>('B1');
 
   const [isLoading, setIsLoading] = useState(false);
-  const [isGoogleLoading, setIsGoogleLoading] = useState(false);
+  const [matchingProfiles, setMatchingProfiles] = useState<LinkedLearnerIdSummary[] | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [heroImageError, setHeroImageError] = useState(false);
 
@@ -100,77 +98,80 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
   };
 
   const buildProfileFromVerified = (verified: any, fallbackPhotoUrl?: string): { profile: UserProfile; resolvedLang: LanguageInfo } => {
-    const firstStoredTarget = Array.isArray(verified.targetLanguages) && verified.targetLanguages.length > 0
-      ? verified.targetLanguages[0]
-      : null;
-
-    const resolvedLang =
-      SUPPORTED_LANGUAGES.find((l) => l.code === verified.targetLanguageCode) ||
-      (firstStoredTarget
-        ? SUPPORTED_LANGUAGES.find((l) => l.name.toLowerCase() === String(firstStoredTarget.language).toLowerCase())
-        : undefined) ||
-      selectedTargetLanguage;
-
-    const resolvedTargets =
-      Array.isArray(verified.targetLanguages) && verified.targetLanguages.length > 0
-        ? verified.targetLanguages
-        : [
-            {
-              language: resolvedLang.name,
-              level: (verified.level as CEFRLevel) || selectedLevel,
-              goal: 'Conversational Fluency & Verified Exchange'
-            }
-          ];
-
-    const rawStats = verified.learningStats as PersistedLearningStats | undefined;
-    const savedVocab = Array.isArray(rawStats?.vocabulary) ? rawStats.vocabulary : [];
-    const resolvedNative =
-      verified.nativeLanguage ||
-      normalizeNativeLanguage(nativeLanguage.trim()) ||
-      INITIAL_USER_PROFILE.nativeLanguage;
-    persistStoredNativeLanguage(resolvedNative);
-
-    const baseProfile: UserProfile = {
-      ...INITIAL_USER_PROFILE,
-      id: verified.userId,
-      name: verified.name,
-      email: verified.email,
-      nativeLanguage: resolvedNative,
-      bio: verified.bio !== undefined ? verified.bio : INITIAL_USER_PROFILE.bio,
-      country: verified.country || country.trim() || INITIAL_USER_PROFILE.country,
-      timezone: verified.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || INITIAL_USER_PROFILE.timezone,
-      avatarUrl: fallbackPhotoUrl || createInitialsAvatarDataUri(verified.name, '#4f46e5'),
-      isVerified: true,
-      verifiedId: verified.verifiedId,
-      verifiedAt: verified.verifiedAt,
-      targetLanguages: resolvedTargets,
-      ...(rawStats && rawStats.statsSource === 'real'
-        ? {
-            streak: rawStats.streak,
-            streakDays: rawStats.streak?.streakDays ?? 0,
-            totalPracticeSeconds: rawStats.totalPracticeSeconds ?? 0,
-            totalPracticeMinutes: rawStats.totalPracticeMinutes ?? 0,
-            correctionsReceived: rawStats.correctionsReceived ?? 0,
-            wordsLearned: savedVocab.length,
-            statsSource: 'real' as const
-          }
-        : {
-            statsSource: undefined
-          })
-    };
-
-    const profile = sanitizeToRealStatsProfile(baseProfile, savedVocab);
+    const built = buildUserProfileFromVerifiedAccount(verified, {
+      fallbackLang: selectedTargetLanguage,
+      fallbackLevel: selectedLevel,
+      fallbackNativeLanguage: nativeLanguage,
+      fallbackCountry: country,
+      fallbackPhotoUrl
+    });
 
     try {
       localStorage.setItem(LAST_EMAIL_KEY, verified.email);
     } catch {}
 
-    return { profile, resolvedLang };
+    return built;
+  };
+
+  const submitLoginWithOptionalUserId = async (selectedUserId?: string) => {
+    setErrorMessage(null);
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      setErrorMessage('Please enter a valid email address.');
+      return;
+    }
+
+    if (!password || password.length < 6) {
+      setErrorMessage('Password must be at least 6 characters long.');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: cleanEmail,
+          password,
+          ...(selectedUserId ? { userId: selectedUserId } : {}),
+          overridePreferences: false
+        })
+      });
+
+      const data = await res.json();
+      if (res.ok && data.ok && data.requiresProfileSelection && Array.isArray(data.matchingProfiles)) {
+        setMatchingProfiles(data.matchingProfiles);
+        setIsLoading(false);
+        return;
+      }
+
+      if (!res.ok || !data.ok || !data.verifiedAccount) {
+        setErrorMessage(data.error || 'Authentication failed. Please check your credentials.');
+        setIsLoading(false);
+        return;
+      }
+
+      setMatchingProfiles(null);
+      const verified = data.verifiedAccount;
+      const { profile, resolvedLang } = buildProfileFromVerified(verified);
+
+      onLoginSuccess(profile, resolvedLang, verified.sessionToken, verified.learningStats);
+    } catch {
+      setErrorMessage('Network error while authenticating. Please check your connection.');
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage(null);
+
+    if (mode === 'signin') {
+      await submitLoginWithOptionalUserId();
+      return;
+    }
 
     const cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
@@ -183,7 +184,7 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
       return;
     }
 
-    if (mode === 'signup' && name.trim().length < 2) {
+    if (name.trim().length < 2) {
       setErrorMessage('Please enter your full name (at least 2 characters).');
       return;
     }
@@ -191,36 +192,28 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
     setIsLoading(true);
 
     try {
-      const endpoint = mode === 'signup' ? '/api/auth/register' : '/api/auth/login';
       const browserTimezone =
         typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone : 'UTC';
       const normalizedNative = normalizeNativeLanguage(nativeLanguage.trim() || 'English');
-      const payload =
-        mode === 'signup'
-          ? {
-              name: name.trim(),
-              email: cleanEmail,
-              password,
-              nativeLanguage: normalizedNative,
-              country: country.trim() || 'Global',
-              timezone: browserTimezone,
-              targetLanguageCode: selectedLangCode,
-              level: selectedLevel,
-              targetLanguages: [
-                {
-                  language: selectedTargetLanguage.name,
-                  level: selectedLevel,
-                  goal: 'Conversational Fluency & Verified Exchange'
-                }
-              ]
-            }
-          : {
-              email: cleanEmail,
-              password,
-              overridePreferences: false
-            };
+      const payload = {
+        name: name.trim(),
+        email: cleanEmail,
+        password,
+        nativeLanguage: normalizedNative,
+        country: country.trim() || 'Global',
+        timezone: browserTimezone,
+        targetLanguageCode: selectedLangCode,
+        level: selectedLevel,
+        targetLanguages: [
+          {
+            language: selectedTargetLanguage.name,
+            level: selectedLevel,
+            goal: 'Conversational Fluency & Verified Exchange'
+          }
+        ]
+      };
 
-      const res = await fetch(endpoint, {
+      const res = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -368,10 +361,18 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
 
             <div className="mb-5">
               <h2 className="text-2xl font-bold text-slate-900 dark:text-[#F0F2F5] tracking-tight">
-                {mode === 'signin' ? t('auth.welcomeBack', uiLang) : t('auth.createProfileTitle', uiLang)}
+                {matchingProfiles
+                  ? t('auth.selectIdTitle', uiLang)
+                  : mode === 'signin'
+                    ? t('auth.welcomeBack', uiLang)
+                    : t('auth.createProfileTitle', uiLang)}
               </h2>
               <p className="text-xs sm:text-sm text-slate-600 dark:text-[#9BA6B2] mt-1">
-                {mode === 'signin' ? t('auth.signInSub', uiLang) : t('auth.signUpSub', uiLang)}
+                {matchingProfiles
+                  ? t('auth.selectIdSub', uiLang)
+                  : mode === 'signin'
+                    ? t('auth.signInSub', uiLang)
+                    : t('auth.signUpSub', uiLang)}
               </p>
             </div>
 
@@ -381,6 +382,7 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
                 type="button"
                 onClick={() => {
                   setMode('signin');
+                  setMatchingProfiles(null);
                   setErrorMessage(null);
                 }}
                 className={`py-2 px-4 rounded-md text-xs font-semibold transition-colors duration-150 cursor-pointer whitespace-nowrap ${
@@ -395,6 +397,7 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
                 type="button"
                 onClick={() => {
                   setMode('signup');
+                  setMatchingProfiles(null);
                   setErrorMessage(null);
                 }}
                 className={`py-2 px-4 rounded-md text-xs font-semibold transition-colors duration-150 cursor-pointer whitespace-nowrap ${
@@ -417,6 +420,67 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
               </div>
             )}
 
+            {matchingProfiles ? (
+              <div className="space-y-3" data-testid="login-id-picker">
+                <div className="space-y-2.5 max-h-72 overflow-y-auto pr-0.5">
+                  {matchingProfiles.map((prof) => {
+                    const langMeta = SUPPORTED_LANGUAGES.find((l) => l.code === prof.targetLanguageCode);
+                    return (
+                      <button
+                        key={prof.userId}
+                        type="button"
+                        disabled={isLoading}
+                        onClick={() => submitLoginWithOptionalUserId(prof.userId)}
+                        className="w-full text-left p-3.5 rounded-xl border border-slate-200 dark:border-[#293342] bg-slate-50 dark:bg-[#10151D] hover:border-[#6485F5] hover:bg-indigo-50/40 dark:hover:bg-[#1B2430] transition-colors flex items-center justify-between gap-3 cursor-pointer disabled:opacity-60"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-semibold text-sm text-slate-900 dark:text-[#F0F2F5] truncate">
+                              {prof.name}
+                            </span>
+                            <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-indigo-500/10 text-indigo-700 dark:text-[#8B97EE] border border-indigo-500/25">
+                              {prof.verifiedId}
+                            </span>
+                          </div>
+                          <div className="text-xs text-slate-600 dark:text-[#9BA6B2] flex items-center gap-2">
+                            <span>
+                              {langMeta ? `${langMeta.flag} ${localizeLanguageName(langMeta.name, uiLang)}` : prof.targetLanguageCode} ({prof.level})
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="truncate">{prof.email}</span>
+                          </div>
+                        </div>
+                        <ArrowRight className="w-4 h-4 text-[#6485F5] shrink-0" />
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="pt-2 flex flex-col sm:flex-row gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('signup');
+                      setMatchingProfiles(null);
+                      setErrorMessage(null);
+                    }}
+                    className="flex-1 py-2 px-3 rounded-lg border border-slate-300 dark:border-[#293342] bg-white dark:bg-[#10151D] hover:bg-slate-50 dark:hover:bg-[#1B2430] text-xs font-semibold text-slate-800 dark:text-[#F0F2F5] cursor-pointer transition-colors"
+                  >
+                    {t('auth.createNewIdSameEmail', uiLang)}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMatchingProfiles(null);
+                      setErrorMessage(null);
+                    }}
+                    className="flex-1 py-2 px-3 rounded-lg text-xs font-medium text-slate-600 dark:text-[#9BA6B2] hover:text-slate-900 dark:hover:text-[#F0F2F5] cursor-pointer transition-colors"
+                  >
+                    {t('auth.backToSignIn', uiLang)}
+                  </button>
+                </div>
+              </div>
+            ) : (
             <form onSubmit={handleSubmit} noValidate className="space-y-4">
               {mode === 'signup' && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -575,6 +639,12 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
                 </div>
               )}
 
+              {mode === 'signup' && (
+                <p className="text-[11px] text-slate-500 dark:text-[#9BA6B2] leading-relaxed">
+                  {t('auth.multiIdSignUpHint', uiLang)}
+                </p>
+              )}
+
               <button
                 type="submit"
                 disabled={isLoading}
@@ -590,6 +660,7 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
                 <ArrowRight className="w-4 h-4 shrink-0" />
               </button>
             </form>
+            )}
           </div>
         </motion.div>
       </div>

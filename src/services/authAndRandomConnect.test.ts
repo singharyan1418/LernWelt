@@ -283,3 +283,143 @@ test('AI Coach engine answers translations, grammar questions, and corrections a
   });
   assert.ok(correctionReply.replyText.includes('dir'));
 });
+
+test('allows creating multiple distinct Learner IDs with the same email, disambiguates login, and isolates profile edits & stats', () => {
+  const auth = new ServerAuthManager({ persistFilePath: null, seedDemoAccount: false });
+  const sharedEmail = 'multi.user@example.com';
+
+  // Create ID #1 (German) with Password A
+  const id1 = auth.registerDirectly({
+    name: 'Aryan German ID',
+    email: sharedEmail,
+    password: 'PasswordOne1',
+    nativeLanguage: 'English',
+    targetLanguageCode: 'de',
+    level: 'B1',
+    now: 1000
+  });
+  assert.equal(id1.ok, true);
+  assert.ok(id1.verifiedAccount);
+
+  // Create ID #2 (Spanish) with the SAME email and SAME password
+  const id2 = auth.registerDirectly({
+    name: 'Aryan Spanish ID',
+    email: sharedEmail,
+    password: 'PasswordOne1',
+    nativeLanguage: 'Hindi',
+    targetLanguageCode: 'es',
+    level: 'A2',
+    now: 2000
+  });
+  assert.equal(id2.ok, true);
+  assert.ok(id2.verifiedAccount);
+
+  // Create ID #3 (French) with the SAME email and DIFFERENT password
+  const id3 = auth.registerDirectly({
+    name: 'Aryan French ID',
+    email: sharedEmail,
+    password: 'PasswordThree3',
+    nativeLanguage: 'English',
+    targetLanguageCode: 'fr',
+    level: 'C1',
+    now: 3000
+  });
+  assert.equal(id3.ok, true);
+  assert.ok(id3.verifiedAccount);
+
+  // Also test creating another user with a different email to verify cross-email isolation
+  const otherUser = auth.registerDirectly({
+    name: 'Other Person',
+    email: 'other.person@example.com',
+    password: 'OtherPassword1',
+    targetLanguageCode: 'it',
+    now: 3500
+  });
+  assert.equal(otherUser.ok, true);
+
+  // All three IDs on sharedEmail must have distinct userId and verifiedId badges
+  const uid1 = id1.verifiedAccount!.userId;
+  const uid2 = id2.verifiedAccount!.userId;
+  const uid3 = id3.verifiedAccount!.userId;
+  assert.notEqual(uid1, uid2);
+  assert.notEqual(uid2, uid3);
+  assert.notEqual(uid1, uid3);
+  assert.notEqual(id1.verifiedAccount!.verifiedId, id2.verifiedAccount!.verifiedId);
+  assert.notEqual(id2.verifiedAccount!.verifiedId, id3.verifiedAccount!.verifiedId);
+  assert.match(id2.verifiedAccount!.verifiedId, /^LW-ID-[A-F0-9]{6}$/);
+  assert.equal(auth.getAccountsByEmail(sharedEmail).length, 3);
+
+  // Signing in with unique PasswordThree3 logs straight into ID #3 without picker
+  const directFrench = auth.loginDirectly({
+    email: sharedEmail,
+    password: 'PasswordThree3'
+  });
+  assert.equal(directFrench.ok, true);
+  assert.equal(directFrench.requiresProfileSelection, undefined);
+  assert.equal(directFrench.verifiedAccount?.userId, uid3);
+
+  // Signing in with shared PasswordOne1 verifies credentials and asks user to choose between ID #1 and ID #2 (never ID #3)
+  const pickerResult = auth.loginDirectly({
+    email: sharedEmail,
+    password: 'PasswordOne1'
+  });
+  assert.equal(pickerResult.ok, true);
+  assert.equal(pickerResult.requiresProfileSelection, true);
+  assert.equal(pickerResult.matchingProfiles?.length, 2);
+  const pickerUserIds = new Set(pickerResult.matchingProfiles?.map((p) => p.userId));
+  assert.equal(pickerUserIds.has(uid1), true);
+  assert.equal(pickerUserIds.has(uid2), true);
+  assert.equal(pickerUserIds.has(uid3), false);
+
+  // Wrong password still rejected with 401
+  const badLogin = auth.loginDirectly({
+    email: sharedEmail,
+    password: 'WrongPassword00'
+  });
+  assert.equal(badLogin.ok, false);
+  assert.equal(badLogin.status, 401);
+
+  // Picking ID #1 signs directly into ID #1
+  const selectedId1 = auth.loginDirectly({
+    email: sharedEmail,
+    password: 'PasswordOne1',
+    userId: uid1
+  });
+  assert.equal(selectedId1.ok, true);
+  assert.equal(selectedId1.verifiedAccount?.userId, uid1);
+  assert.equal(selectedId1.verifiedAccount?.name, 'Aryan German ID');
+
+  // Updating profile & stats on ID #1 does NOT mutate ID #2
+  const updatedId1 = auth.updateProfileDirectly({
+    userId: uid1,
+    email: sharedEmail,
+    name: 'Aryan DE Edited',
+    bio: 'Only on ID #1',
+    targetLanguageCode: 'de',
+    level: 'B2'
+  });
+  assert.equal(updatedId1.ok, true);
+  auth.updateLearningStats({ userId: uid1, email: sharedEmail }, { totalPracticeSeconds: 420 });
+  auth.updateLearningStats({ userId: uid2, email: sharedEmail }, { totalPracticeSeconds: 90 });
+
+  assert.equal(auth.getAccountById(uid1)?.name, 'Aryan DE Edited');
+  assert.equal(auth.getAccountById(uid1)?.learningStats?.totalPracticeSeconds, 420);
+  assert.equal(auth.getAccountById(uid2)?.name, 'Aryan Spanish ID');
+  assert.equal(auth.getAccountById(uid2)?.learningStats?.totalPracticeSeconds, 90);
+
+  // Session token allows listing & switching across linked IDs for sharedEmail ONLY
+  const token1 = selectedId1.verifiedAccount!.sessionToken;
+  const linked = auth.getLinkedProfilesForSession(token1);
+  assert.equal(linked.ok, true);
+  assert.equal(linked.profiles?.length, 3);
+
+  const switchToId2 = auth.switchProfileWithSession(token1, uid2);
+  assert.equal(switchToId2.ok, true);
+  assert.equal(switchToId2.verifiedAccount?.userId, uid2);
+
+  // Cross-email switch attempt must be forbidden (403)
+  const crossEmailSwitch = auth.switchProfileWithSession(token1, otherUser.verifiedAccount!.userId);
+  assert.equal(crossEmailSwitch.ok, false);
+  assert.equal(crossEmailSwitch.status, 403);
+});
+

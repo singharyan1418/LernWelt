@@ -401,3 +401,15 @@ export interface CalendarEvent {
   reminderSet?: boolean;
   meetingUrl?: string;
 }
+
+export interface LinkedLearnerIdSummary {
+  userId: string;
+  verifiedId: string;
+  email: string;
+  name: string;
+  nativeLanguage?: string;
+  targetLanguageCode: string;
+  level: string;
+  createdAt: number;
+  lastVerifiedAt: number | null;
+}

@@ -23,9 +23,13 @@ import {
   VolumeX,
   BarChart3,
   ChevronDown,
-  ChevronUp
+  ChevronUp,
+  Copy,
+  UserPlus,
+  Users,
+  KeyRound
 } from 'lucide-react';
-import { CEFRLevel, StreakRewardId, UserProfile, UserStreak } from '../../types';
+import { CEFRLevel, LanguageInfo, LinkedLearnerIdSummary, StreakRewardId, UserProfile, UserStreak } from '../../types';
 import { SUPPORTED_LANGUAGES } from '../../data/mockData';
 import { StreakProgressIcon } from '../streak/StreakProgressIcon';
 import { WeeklyPracticeChart } from './WeeklyPracticeChart';
@@ -37,7 +41,8 @@ import {
   evaluateStreakRewards,
   setFeaturedStreakReward
 } from '../../services/streakRewardsService';
-import { formatPracticedDuration } from '../../services/learningStatsService';
+import { formatPracticedDuration, PersistedLearningStats } from '../../services/learningStatsService';
+import { buildUserProfileFromVerifiedAccount } from '../../services/authProfileHelper';
 import { AppTheme } from '../../services/themeService';
 import {
   persistAudioNotificationsEnabled,
@@ -63,6 +68,14 @@ import { OfficialGoogleSignInButton } from '../common/OfficialGoogleSignInButton
 
 interface ProfileViewProps {
   userProfile: UserProfile;
+  sessionToken?: string | null;
+  onSessionTokenIssued?: (token: string | null) => void;
+  onSwitchToVerifiedAccount?: (
+    profile: UserProfile,
+    targetLanguage: LanguageInfo,
+    sessionToken?: string,
+    learningStats?: PersistedLearningStats
+  ) => void;
   theme?: AppTheme;
   onChangeTheme?: (theme: AppTheme) => void;
   audioNotificationsEnabled?: boolean;
@@ -75,6 +88,9 @@ interface ProfileViewProps {
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
   userProfile,
+  sessionToken = null,
+  onSessionTokenIssued,
+  onSwitchToVerifiedAccount,
   theme = 'dark',
   onChangeTheme,
   audioNotificationsEnabled,
@@ -123,6 +139,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const [profileError, setProfileError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [copiedVerifiedId, setCopiedVerifiedId] = useState(false);
+
+  // Multi-ID management on the same email address
+  const [linkedIds, setLinkedIds] = useState<LinkedLearnerIdSummary[]>([]);
+  const [isLoadingLinkedIds, setIsLoadingLinkedIds] = useState(false);
+  const [switchingUserId, setSwitchingUserId] = useState<string | null>(null);
+  const [linkedIdsError, setLinkedIdsError] = useState<string | null>(null);
+  const [unlockPassword, setUnlockPassword] = useState('');
+  const [isUnlockingIds, setIsUnlockingIds] = useState(false);
+
+  const [showCreateAdditionalIdForm, setShowCreateAdditionalIdForm] = useState(false);
+  const [newIdName, setNewIdName] = useState('');
+  const [newIdPassword, setNewIdPassword] = useState('');
+  const [newIdNativeLang, setNewIdNativeLang] = useState(userProfile.nativeLanguage || 'English');
+  const [newIdTargetLangCode, setNewIdTargetLangCode] = useState(SUPPORTED_LANGUAGES[1]?.code || SUPPORTED_LANGUAGES[0].code);
+  const [newIdLevel, setNewIdLevel] = useState<CEFRLevel>('B1');
+  const [isCreatingNewId, setIsCreatingNewId] = useState(false);
 
   useEffect(() => {
     setName(userProfile.name);
@@ -131,7 +164,42 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setCountry(userProfile.country);
     setNativeLanguage(userProfile.nativeLanguage);
     setTargetLanguages(userProfile.targetLanguages);
+    setNewIdNativeLang(userProfile.nativeLanguage || 'English');
   }, [userProfile]);
+
+  useEffect(() => {
+    if (!sessionToken) {
+      setLinkedIds([]);
+      return;
+    }
+    let cancelled = false;
+    setIsLoadingLinkedIds(true);
+    setLinkedIdsError(null);
+    fetch('/api/auth/linked-ids', {
+      headers: { Authorization: `Bearer ${sessionToken}` }
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data?.error || 'Could not load linked IDs');
+        return data;
+      })
+      .then((data) => {
+        if (!cancelled && Array.isArray(data?.profiles)) {
+          setLinkedIds(data.profiles);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setLinkedIdsError(err?.message || 'Could not load linked Learner IDs');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingLinkedIds(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionToken, userProfile.id, userProfile.verifiedId]);
 
   useEffect(() => {
     const unsub = initGmailAuth(
@@ -438,6 +506,25 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <div>
                 <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2.5">
                   <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-[#F1F4FA]">{userProfile.name}</h1>
+                  {userProfile.verifiedId && (
+                    <button
+                      type="button"
+                      data-testid="profile-header-verified-id"
+                      onClick={() => {
+                        if (userProfile.verifiedId && typeof navigator !== 'undefined' && navigator.clipboard) {
+                          navigator.clipboard.writeText(userProfile.verifiedId).catch(() => {});
+                          setCopiedVerifiedId(true);
+                          setTimeout(() => setCopiedVerifiedId(false), 1800);
+                        }
+                      }}
+                      title={t('common.copy', uiLang)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-indigo-500/10 hover:bg-indigo-500/15 border border-indigo-500/30 text-[11px] font-mono font-semibold text-indigo-700 dark:text-[#8B97EE] transition-colors cursor-pointer"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <span>{t('profile.learnerIdBadge', uiLang, { id: userProfile.verifiedId })}</span>
+                      {copiedVerifiedId ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3 opacity-70" />}
+                    </button>
+                  )}
                   {rewardsEvaluation.featuredReward && (() => {
                     const feat = rewardsEvaluation.featuredReward;
                     const locFeat = localizeStreakReward(
@@ -738,6 +825,389 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         onClaimReward={handleClaimStreakReward}
         onToggleFeatured={handleToggleFeaturedReward}
       />
+
+      {/* Multi-ID Management & Switching on the Same Email */}
+      {onSwitchToVerifiedAccount && userProfile.email && (
+        <section
+          aria-label={t('profile.linkedIdsTitle', uiLang)}
+          data-testid="linked-ids-section"
+          className="bg-white dark:bg-[#0E1422] border border-slate-200 dark:border-[#1D263B] rounded-xl p-6 sm:p-7 space-y-4 shadow-xs dark:shadow-none"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <Users className="w-4 h-4 text-indigo-600 dark:text-[#8B97EE]" />
+                <h2 className="text-base font-bold text-slate-900 dark:text-[#F1F4FA] tracking-tight">
+                  {t('profile.linkedIdsTitle', uiLang)}
+                </h2>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-[#8E99B2] mt-0.5">
+                {t('profile.linkedIdsSub', uiLang, { email: userProfile.email })}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              data-testid="toggle-create-additional-id-btn"
+              onClick={() => {
+                setShowCreateAdditionalIdForm((prev) => !prev);
+                setLinkedIdsError(null);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#5C6AE0] hover:bg-[#6A77E8] text-white text-xs font-semibold border border-[#6E7AE8]/40 transition-colors cursor-pointer shrink-0"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              <span>
+                {showCreateAdditionalIdForm
+                  ? t('common.cancel', uiLang)
+                  : t('profile.createAdditionalIdBtn', uiLang)}
+              </span>
+            </button>
+          </div>
+
+          {linkedIdsError && (
+            <div
+              role="alert"
+              className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 flex items-start gap-2 text-xs text-rose-700 dark:text-rose-200"
+            >
+              <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              <span>{linkedIdsError}</span>
+            </div>
+          )}
+
+          {showCreateAdditionalIdForm && (
+            <form
+              data-testid="create-additional-id-form"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setLinkedIdsError(null);
+                const cleanName = newIdName.trim();
+                if (cleanName.length < 2) {
+                  setLinkedIdsError(t('profile.errNameShort', uiLang));
+                  return;
+                }
+                if (!newIdPassword || newIdPassword.length < 6) {
+                  setLinkedIdsError('Password must be at least 6 characters long.');
+                  return;
+                }
+                setIsCreatingNewId(true);
+                try {
+                  const targetLangObj =
+                    SUPPORTED_LANGUAGES.find((l) => l.code === newIdTargetLangCode) || SUPPORTED_LANGUAGES[0];
+                  const canonicalNative = normalizeNativeLanguage(newIdNativeLang.trim() || 'English');
+                  const res = await fetch('/api/auth/register', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      name: cleanName,
+                      email: userProfile.email,
+                      password: newIdPassword,
+                      nativeLanguage: canonicalNative,
+                      country: userProfile.country || 'Global',
+                      timezone: userProfile.timezone,
+                      targetLanguageCode: newIdTargetLangCode,
+                      level: newIdLevel,
+                      targetLanguages: [
+                        {
+                          language: targetLangObj.name,
+                          level: newIdLevel,
+                          goal: 'Conversational Fluency & Verified Exchange'
+                        }
+                      ]
+                    })
+                  });
+                  const data = await res.json();
+                  if (!res.ok || !data.ok || !data.verifiedAccount) {
+                    setLinkedIdsError(data?.error || 'Could not create new Learner ID.');
+                    return;
+                  }
+                  const verified = data.verifiedAccount;
+                  const built = buildUserProfileFromVerifiedAccount(verified, {
+                    fallbackLang: targetLangObj,
+                    fallbackLevel: newIdLevel,
+                    fallbackNativeLanguage: canonicalNative,
+                    fallbackCountry: userProfile.country
+                  });
+                  setNewIdName('');
+                  setNewIdPassword('');
+                  setShowCreateAdditionalIdForm(false);
+                  onSwitchToVerifiedAccount(
+                    built.profile,
+                    built.resolvedLang,
+                    verified.sessionToken,
+                    verified.learningStats
+                  );
+                  setSavedSuccess(
+                    t('profile.createdAdditionalIdToast', canonicalNative, {
+                      id: verified.verifiedId,
+                      name: verified.name
+                    })
+                  );
+                } catch {
+                  setLinkedIdsError('Network error while creating additional Learner ID.');
+                } finally {
+                  setIsCreatingNewId(false);
+                }
+              }}
+              className="p-4 rounded-xl bg-slate-50 dark:bg-[#090E18] border border-slate-200 dark:border-[#1D263B] space-y-3.5"
+            >
+              <div>
+                <h3 className="text-xs font-bold text-slate-900 dark:text-[#F1F4FA]">
+                  {t('profile.createAdditionalIdTitle', uiLang, { email: userProfile.email })}
+                </h3>
+                <p className="text-[11px] text-slate-600 dark:text-[#8E99B2] mt-0.5">
+                  {t('profile.createAdditionalIdSub', uiLang)}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="new-id-name" className="block text-[11px] font-medium text-slate-700 dark:text-[#C6CEE0] mb-1">
+                    {t('auth.fullName', uiLang)}
+                  </label>
+                  <input
+                    id="new-id-name"
+                    type="text"
+                    value={newIdName}
+                    onChange={(e) => setNewIdName(e.target.value)}
+                    placeholder={t('auth.fullName', uiLang)}
+                    className="w-full bg-white dark:bg-[#0E1422] border border-slate-300 dark:border-[#1D263B] rounded-lg px-3 py-2 text-xs text-slate-900 dark:text-[#F1F4FA] focus:outline-none focus:border-[#5C6AE0]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="new-id-password" className="block text-[11px] font-medium text-slate-700 dark:text-[#C6CEE0] mb-1">
+                    {t('auth.password', uiLang)}
+                  </label>
+                  <input
+                    id="new-id-password"
+                    type="password"
+                    value={newIdPassword}
+                    onChange={(e) => setNewIdPassword(e.target.value)}
+                    placeholder="Min. 6 characters"
+                    className="w-full bg-white dark:bg-[#0E1422] border border-slate-300 dark:border-[#1D263B] rounded-lg px-3 py-2 text-xs text-slate-900 dark:text-[#F1F4FA] focus:outline-none focus:border-[#5C6AE0]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="new-id-native-lang" className="block text-[11px] font-medium text-slate-700 dark:text-[#C6CEE0] mb-1">
+                    {t('auth.nativeLanguage', uiLang)}
+                  </label>
+                  <select
+                    id="new-id-native-lang"
+                    value={normalizeNativeLanguage(newIdNativeLang)}
+                    onChange={(e) => setNewIdNativeLang(e.target.value)}
+                    className="w-full bg-white dark:bg-[#0E1422] border border-slate-300 dark:border-[#1D263B] rounded-lg px-3 py-2 text-xs text-slate-900 dark:text-[#F1F4FA] focus:outline-none focus:border-[#5C6AE0]"
+                  >
+                    {NATIVE_LANGUAGE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.flag} {opt.nativeLabel}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label htmlFor="new-id-target-lang" className="block text-[11px] font-medium text-slate-700 dark:text-[#C6CEE0] mb-1">
+                      {t('auth.learningLanguage', uiLang)}
+                    </label>
+                    <select
+                      id="new-id-target-lang"
+                      value={newIdTargetLangCode}
+                      onChange={(e) => setNewIdTargetLangCode(e.target.value)}
+                      className="w-full bg-white dark:bg-[#0E1422] border border-slate-300 dark:border-[#1D263B] rounded-lg px-2.5 py-2 text-xs text-slate-900 dark:text-[#F1F4FA] focus:outline-none focus:border-[#5C6AE0]"
+                    >
+                      {SUPPORTED_LANGUAGES.map((l) => (
+                        <option key={l.code} value={l.code}>
+                          {l.flag} {localizeLanguageName(l.name, uiLang)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="new-id-level" className="block text-[11px] font-medium text-slate-700 dark:text-[#C6CEE0] mb-1">
+                      {t('auth.currentLevel', uiLang)}
+                    </label>
+                    <select
+                      id="new-id-level"
+                      value={newIdLevel}
+                      onChange={(e) => setNewIdLevel(e.target.value as CEFRLevel)}
+                      className="w-full bg-white dark:bg-[#0E1422] border border-slate-300 dark:border-[#1D263B] rounded-lg px-2.5 py-2 text-xs text-slate-900 dark:text-[#F1F4FA] focus:outline-none focus:border-[#5C6AE0]"
+                    >
+                      {(['A1', 'A2', 'B1', 'B2', 'C1', 'C2'] as CEFRLevel[]).map((lvl) => (
+                        <option key={lvl} value={lvl}>
+                          {lvl}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={isCreatingNewId}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#5C6AE0] hover:bg-[#6A77E8] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{isCreatingNewId ? t('common.saving', uiLang) : t('profile.createAdditionalIdSubmit', uiLang)}</span>
+                </button>
+              </div>
+            </form>
+          )}
+
+          {sessionToken ? (
+            <div className="space-y-2.5">
+              {isLoadingLinkedIds ? (
+                <p className="text-xs text-slate-500 dark:text-[#8E99B2]">{t('common.loading', uiLang)}</p>
+              ) : (
+                <>
+                  <p className="text-[11px] text-slate-500 dark:text-[#8E99B2]">
+                    {t('profile.linkedIdsRefreshHint', uiLang, {
+                      count: linkedIds.length || 1,
+                      email: userProfile.email
+                    })}
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {linkedIds.map((prof) => {
+                      const isCurrent = prof.userId === userProfile.id;
+                      const langMeta = SUPPORTED_LANGUAGES.find((l) => l.code === prof.targetLanguageCode);
+                      return (
+                        <div
+                          key={prof.userId}
+                          data-testid={`linked-id-card-${prof.verifiedId}`}
+                          className={`p-3.5 rounded-xl border flex items-center justify-between gap-3 ${
+                            isCurrent
+                              ? 'bg-[#5C6AE0]/10 border-[#5C6AE0]'
+                              : 'bg-slate-50 dark:bg-[#090E18] border-slate-200 dark:border-[#1D263B]'
+                          }`}
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-semibold text-sm text-slate-900 dark:text-[#F1F4FA] truncate">
+                                {prof.name}
+                              </span>
+                              <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-700 dark:text-[#8B97EE] border border-indigo-500/25">
+                                {prof.verifiedId}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-600 dark:text-[#8E99B2]">
+                              {langMeta ? `${langMeta.flag} ${localizeLanguageName(langMeta.name, uiLang)}` : prof.targetLanguageCode} ({prof.level})
+                            </div>
+                          </div>
+
+                          {isCurrent ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#5C6AE0] text-white text-[10px] font-semibold shrink-0">
+                              <Check className="w-3 h-3" />
+                              <span>{t('profile.activeIdBadge', uiLang)}</span>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={switchingUserId === prof.userId}
+                              onClick={async () => {
+                                setLinkedIdsError(null);
+                                setSwitchingUserId(prof.userId);
+                                try {
+                                  const res = await fetch('/api/auth/switch-profile', {
+                                    method: 'POST',
+                                    headers: {
+                                      'Content-Type': 'application/json',
+                                      Authorization: `Bearer ${sessionToken}`
+                                    },
+                                    body: JSON.stringify({ targetUserId: prof.userId })
+                                  });
+                                  const data = await res.json();
+                                  if (!res.ok || !data.ok || !data.verifiedAccount) {
+                                    setLinkedIdsError(data?.error || 'Could not switch Learner ID.');
+                                    return;
+                                  }
+                                  const verified = data.verifiedAccount;
+                                  const built = buildUserProfileFromVerifiedAccount(verified);
+                                  onSwitchToVerifiedAccount(
+                                    built.profile,
+                                    built.resolvedLang,
+                                    verified.sessionToken,
+                                    verified.learningStats
+                                  );
+                                } catch {
+                                  setLinkedIdsError('Network error while switching Learner ID.');
+                                } finally {
+                                  setSwitchingUserId(null);
+                                }
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-white dark:bg-[#141C2E] hover:bg-slate-100 dark:hover:bg-[#1B253B] text-slate-900 dark:text-[#F1F4FA] border border-slate-300 dark:border-[#283450] text-[11px] font-semibold cursor-pointer shrink-0 disabled:opacity-60 transition-colors"
+                            >
+                              {switchingUserId === prof.userId
+                                ? t('profile.switchingId', uiLang)
+                                : t('profile.switchToId', uiLang)}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+          ) : (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setLinkedIdsError(null);
+                if (!unlockPassword || unlockPassword.length < 6) {
+                  setLinkedIdsError('Password must be at least 6 characters long.');
+                  return;
+                }
+                setIsUnlockingIds(true);
+                try {
+                  const res = await fetch('/api/auth/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      email: userProfile.email,
+                      password: unlockPassword,
+                      userId: userProfile.id,
+                      overridePreferences: false
+                    })
+                  });
+                  const data = await res.json();
+                  if (!res.ok || !data.ok || !data.verifiedAccount?.sessionToken) {
+                    setLinkedIdsError(data?.error || 'Password verification failed.');
+                    return;
+                  }
+                  setUnlockPassword('');
+                  onSessionTokenIssued?.(data.verifiedAccount.sessionToken);
+                } catch {
+                  setLinkedIdsError('Network error while verifying session.');
+                } finally {
+                  setIsUnlockingIds(false);
+                }
+              }}
+              className="p-3.5 rounded-xl bg-slate-50 dark:bg-[#090E18] border border-slate-200 dark:border-[#1D263B] flex flex-col sm:flex-row sm:items-center gap-3 justify-between"
+            >
+              <div className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-[#8E99B2]">
+                <KeyRound className="w-4 h-4 text-indigo-600 dark:text-[#8B97EE] shrink-0 mt-0.5" />
+                <span>{t('profile.unlockSwitcherTitle', uiLang, { email: userProfile.email })}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <input
+                  type="password"
+                  value={unlockPassword}
+                  onChange={(e) => setUnlockPassword(e.target.value)}
+                  placeholder={t('auth.password', uiLang)}
+                  className="bg-white dark:bg-[#0E1422] border border-slate-300 dark:border-[#1D263B] rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-[#F1F4FA] focus:outline-none focus:border-[#5C6AE0] w-36"
+                />
+                <button
+                  type="submit"
+                  disabled={isUnlockingIds}
+                  className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-[#141C2E] hover:bg-slate-800 dark:hover:bg-[#1B253B] text-white dark:text-[#F1F4FA] border border-slate-700 dark:border-[#283450] text-xs font-semibold cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                >
+                  {t('profile.unlockSwitcherBtn', uiLang)}
+                </button>
+              </div>
+            </form>
+          )}
+        </section>
+      )}
 
       {/* Appearance / Theme Preference Selector */}
       <section

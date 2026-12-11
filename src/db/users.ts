@@ -55,6 +55,36 @@ export async function getOrCreateUser(
   }
 }
 
+export async function getUserProfileFromDbByUid(uid: string) {
+  try {
+    const cleanUid = uid.trim();
+    if (!cleanUid) return null;
+    const rows = await db
+      .select()
+      .from(users)
+      .where(eq(users.uid, cleanUid))
+      .limit(1);
+    return rows[0] || null;
+  } catch (error) {
+    console.warn('Database user lookup by uid failed:', error);
+    return null;
+  }
+}
+
+export async function getUserProfilesFromDbByEmail(email: string) {
+  try {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail) return [];
+    return await db
+      .select()
+      .from(users)
+      .where(eq(users.email, cleanEmail));
+  } catch (error) {
+    console.warn('Database user list lookup by email failed:', error);
+    return [];
+  }
+}
+
 export async function getUserProfileFromDbByEmail(email: string) {
   try {
     const cleanEmail = email.trim().toLowerCase();

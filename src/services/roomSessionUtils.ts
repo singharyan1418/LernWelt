@@ -469,6 +469,50 @@ export function filterDirectoryVisibleRooms(rooms: ReadonlyArray<LanguageRoom>):
   return rooms.filter((room) => isDirectoryVisibleRoom(room));
 }
 
+export function resolveRoomDirectoryLanguageFilter(
+  selectedLanguage?: Pick<LanguageInfo, 'name' | 'code'> | null
+): string {
+  const name = selectedLanguage?.name?.trim();
+  return name ? name : 'all';
+}
+
+export function filterDirectoryRooms(
+  rooms: ReadonlyArray<LanguageRoom>,
+  params: {
+    searchTerm?: string;
+    filterLanguage?: string;
+    filterLevel?: string;
+  }
+): LanguageRoom[] {
+  const normalizedSearch = (params.searchTerm || '').trim().toLowerCase();
+  const normalizedLang = (params.filterLanguage || 'all').trim().toLowerCase();
+  const normalizedLevel = (params.filterLevel || 'all').trim().toLowerCase();
+
+  return rooms.filter((room) => {
+    if (!isDirectoryVisibleRoom(room)) {
+      return false;
+    }
+
+    const matchesSearch =
+      !normalizedSearch ||
+      room.title.toLowerCase().includes(normalizedSearch) ||
+      room.languageName.toLowerCase().includes(normalizedSearch) ||
+      room.currentTopic.toLowerCase().includes(normalizedSearch) ||
+      room.host.name.toLowerCase().includes(normalizedSearch);
+
+    const matchesLang =
+      normalizedLang === 'all' ||
+      room.languageName.toLowerCase() === normalizedLang ||
+      room.languageCode.toLowerCase() === normalizedLang;
+
+    const matchesLevel =
+      normalizedLevel === 'all' ||
+      room.levelRange.toLowerCase().includes(normalizedLevel);
+
+    return matchesSearch && matchesLang && matchesLevel;
+  });
+}
+
 export interface VideoTrackLike {
   kind?: string;
   enabled?: boolean;

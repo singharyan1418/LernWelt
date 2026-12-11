@@ -67,10 +67,24 @@ export interface Step1AuthOutcome {
   purpose?: 'signin' | 'create-profile' | 'profile-update';
 }
 
+export interface LinkedAccountSummary {
+  userId: string;
+  verifiedId: string;
+  email: string;
+  name: string;
+  nativeLanguage?: string;
+  targetLanguageCode: string;
+  level: string;
+  createdAt: number;
+  lastVerifiedAt: number | null;
+}
+
 export interface Step2OtpOutcome {
   ok: boolean;
   status: number;
   error?: string;
+  requiresProfileSelection?: boolean;
+  matchingProfiles?: LinkedAccountSummary[];
   verifiedAccount?: {
     userId: string;
     email: string;
@@ -121,9 +135,9 @@ export function generateVerifiedLearnerId(email: string): string {
 }
 
 export class ServerAuthManager {
-  private accounts = new Map<string, StoredAccountRecord>();
+  private accountsById = new Map<string, StoredAccountRecord>();
   private challenges = new Map<string, PendingOtpChallenge>();
-  private activeSessions = new Map<string, string>(); // sessionToken -> email
+  private activeSessions = new Map<string, { userId: string; email: string }>(); // sessionToken -> { userId, email }
   private verifiedUserIds = new Map<string, { verifiedId: string; email: string; name: string; verifiedAt: number }>();
   private persistFilePath: string | null;
 
@@ -137,7 +151,7 @@ export class ServerAuthManager {
         { userId: 'usr_alex_gmail', email: 'alex.rivera@gmail.com', name: 'Alex Rivera' }
       ];
       for (const seedInfo of demoSeeds) {
-        if (!this.accounts.has(seedInfo.email)) {
+        if (!this.accountsById.has(seedInfo.userId)) {
           const { salt, hash } = hashPasswordScrypt('LernWelt2026');
           const seeded: StoredAccountRecord = {
             userId: seedInfo.userId,
@@ -146,14 +160,14 @@ export class ServerAuthManager {
             nativeLanguage: 'English',
             passwordSalt: salt,
             passwordHash: hash,
-            verifiedId: generateVerifiedLearnerId(seedInfo.email),
+            verifiedId: this.generateUniqueVerifiedId(seedInfo.email),
             isVerified: true,
             targetLanguageCode: 'de',
             level: 'B1',
             createdAt: Date.now(),
             lastVerifiedAt: Date.now()
           };
-          this.accounts.set(seeded.email, seeded);
+          this.accountsById.set(seeded.userId, seeded);
           this.verifiedUserIds.set(seeded.userId, {
             verifiedId: seeded.verifiedId,
             email: seeded.email,
@@ -165,6 +179,90 @@ export class ServerAuthManager {
     }
   }
 
+  private generateUniqueUserId(email: string): string {
+    const cleanEmail = normalizeEmail(email);
+    const deterministic = `usr_${crypto.createHash('sha256').update(cleanEmail).digest('hex').slice(0, 10)}`;
+    if (!this.accountsById.has(deterministic)) {
+      return deterministic;
+    }
+    let candidate = '';
+    do {
+      candidate = `usr_${crypto.randomBytes(6).toString('hex')}`;
+    } while (this.accountsById.has(candidate));
+    return candidate;
+  }
+
+  private generateUniqueVerifiedId(email: string): string {
+    const usedIds = new Set<string>();
+    for (const acc of this.accountsById.values()) {
+      if (acc.verifiedId) usedIds.add(acc.verifiedId.toUpperCase());
+    }
+    for (const v of this.verifiedUserIds.values()) {
+      if (v.verifiedId) usedIds.add(v.verifiedId.toUpperCase());
+    }
+
+    const baseCandidate = generateVerifiedLearnerId(email);
+    if (!usedIds.has(baseCandidate.toUpperCase())) {
+      return baseCandidate;
+    }
+
+    let candidate = '';
+    do {
+      candidate = `LW-ID-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    } while (usedIds.has(candidate));
+    return candidate;
+  }
+
+  private toLinkedAccountSummary(acc: StoredAccountRecord): LinkedAccountSummary {
+    return {
+      userId: acc.userId,
+      verifiedId: acc.verifiedId,
+      email: acc.email,
+      name: acc.name,
+      nativeLanguage: acc.nativeLanguage,
+      targetLanguageCode: acc.targetLanguageCode,
+      level: acc.level,
+      createdAt: acc.createdAt,
+      lastVerifiedAt: acc.lastVerifiedAt
+    };
+  }
+
+  private buildVerifiedResponse(account: StoredAccountRecord, now: number): Step2OtpOutcome {
+    const sessionToken = `sess_${crypto.randomBytes(18).toString('hex')}`;
+    this.activeSessions.set(sessionToken, {
+      userId: account.userId,
+      email: account.email
+    });
+    this.verifiedUserIds.set(account.userId, {
+      verifiedId: account.verifiedId,
+      email: account.email,
+      name: account.name,
+      verifiedAt: now
+    });
+
+    return {
+      ok: true,
+      status: 200,
+      verifiedAccount: {
+        userId: account.userId,
+        email: account.email,
+        name: account.name,
+        nativeLanguage: account.nativeLanguage,
+        bio: account.bio,
+        country: account.country,
+        timezone: account.timezone,
+        verifiedId: account.verifiedId,
+        isVerified: true,
+        targetLanguageCode: account.targetLanguageCode,
+        level: account.level,
+        targetLanguages: account.targetLanguages,
+        learningStats: account.learningStats,
+        verifiedAt: now,
+        sessionToken
+      }
+    };
+  }
+
   private loadFromDisk() {
     if (!this.persistFilePath) return;
     try {
@@ -174,13 +272,20 @@ export class ServerAuthManager {
         if (Array.isArray(parsed?.accounts)) {
           for (const acc of parsed.accounts) {
             if (acc && acc.email && acc.passwordHash && acc.passwordSalt) {
-              this.accounts.set(normalizeEmail(acc.email), acc);
-              if (acc.isVerified && acc.userId && acc.verifiedId) {
-                this.verifiedUserIds.set(acc.userId, {
-                  verifiedId: acc.verifiedId,
-                  email: acc.email,
-                  name: acc.name,
-                  verifiedAt: acc.lastVerifiedAt || Date.now()
+              const cleanEmail = normalizeEmail(acc.email);
+              const uid = String(acc.userId || '').trim() || this.generateUniqueUserId(cleanEmail);
+              const normalizedAcc: StoredAccountRecord = {
+                ...acc,
+                userId: uid,
+                email: cleanEmail
+              };
+              this.accountsById.set(uid, normalizedAcc);
+              if (normalizedAcc.isVerified && normalizedAcc.verifiedId) {
+                this.verifiedUserIds.set(uid, {
+                  verifiedId: normalizedAcc.verifiedId,
+                  email: cleanEmail,
+                  name: normalizedAcc.name,
+                  verifiedAt: normalizedAcc.lastVerifiedAt || Date.now()
                 });
               }
             }
@@ -201,7 +306,7 @@ export class ServerAuthManager {
       }
       fs.writeFileSync(
         this.persistFilePath,
-        JSON.stringify({ accounts: Array.from(this.accounts.values()) }, null, 2),
+        JSON.stringify({ accounts: Array.from(this.accountsById.values()) }, null, 2),
         'utf8'
       );
     } catch {
@@ -240,12 +345,12 @@ export class ServerAuthManager {
     }
 
     const email = validation.normalizedEmail;
-    const existing = this.accounts.get(email);
+    const existing = this.getAccountByEmail(email);
     let resolvedName = String(params.name || '').trim() || deriveDisplayNameFromEmail(email);
     const cleanNativeLang = String(params.nativeLanguage || '').trim() || undefined;
     const cleanBio = String(params.bio || '').trim() || undefined;
 
-    if (existing) {
+    if (existing && params.mode === 'signin') {
       const passwordMatches = verifyPasswordScrypt(
         params.password,
         existing.passwordSalt,
@@ -265,7 +370,7 @@ export class ServerAuthManager {
       if (cleanBio) existing.bio = cleanBio;
     } else {
       const { salt, hash } = hashPasswordScrypt(params.password);
-      const userId = `usr_${crypto.createHash('sha256').update(email).digest('hex').slice(0, 10)}`;
+      const userId = this.generateUniqueUserId(email);
       const created: StoredAccountRecord = {
         userId,
         email,
@@ -274,14 +379,14 @@ export class ServerAuthManager {
         bio: cleanBio,
         passwordSalt: salt,
         passwordHash: hash,
-        verifiedId: generateVerifiedLearnerId(email),
+        verifiedId: this.generateUniqueVerifiedId(email),
         isVerified: false,
         targetLanguageCode: params.targetLanguageCode || 'de',
         level: params.level || 'B1',
         createdAt: now,
         lastVerifiedAt: null
       };
-      this.accounts.set(email, created);
+      this.accountsById.set(created.userId, created);
       this.saveToDisk();
     }
 
@@ -384,7 +489,7 @@ export class ServerAuthManager {
       maxAttempts: MAX_OTP_ATTEMPTS,
       targetLanguageCode: params.targetLanguageCode || 'de',
       level: params.level || 'B1',
-      accountExisted: this.accounts.has(email),
+      accountExisted: this.getAccountsByEmail(email).length > 0,
       purpose: 'profile-update',
       profileUserId: String(params.userId || '').trim() || `usr_${crypto.randomBytes(5).toString('hex')}`
     });
@@ -398,7 +503,7 @@ export class ServerAuthManager {
       maskedEmail: maskEmailAddress(email),
       expiresAt,
       otpCodeForDelivery: otpCode,
-      accountExisted: this.accounts.has(email),
+      accountExisted: this.getAccountsByEmail(email).length > 0,
       purpose: 'profile-update'
     };
   }
@@ -520,11 +625,11 @@ export class ServerAuthManager {
 
     if (challenge.purpose === 'profile-update') {
       const userId =
-        challenge.profileUserId ||
-        `usr_${crypto.createHash('sha256').update(email).digest('hex').slice(0, 10)}`;
-      const verifiedId = generateVerifiedLearnerId(email);
-      const existingAcc = this.accounts.get(email);
+        challenge.profileUserId || this.generateUniqueUserId(email);
+      const existingAcc = this.accountsById.get(userId);
+      const verifiedId = existingAcc?.verifiedId || this.generateUniqueVerifiedId(email);
       if (existingAcc) {
+        existingAcc.email = email;
         existingAcc.isVerified = true;
         existingAcc.lastVerifiedAt = now;
         existingAcc.name = challenge.name || existingAcc.name;
@@ -534,7 +639,7 @@ export class ServerAuthManager {
       }
 
       const sessionToken = `sess_${crypto.randomBytes(18).toString('hex')}`;
-      this.activeSessions.set(sessionToken, email);
+      this.activeSessions.set(sessionToken, { userId, email });
       this.verifiedUserIds.set(userId, {
         verifiedId,
         email,
@@ -561,7 +666,7 @@ export class ServerAuthManager {
       };
     }
 
-    const account = this.accounts.get(email);
+    const account = this.getAccountByEmail(email);
     if (!account) {
       return {
         ok: false,
@@ -577,37 +682,81 @@ export class ServerAuthManager {
     if (challenge.bio) account.bio = challenge.bio;
     this.saveToDisk();
 
-    const sessionToken = `sess_${crypto.randomBytes(18).toString('hex')}`;
-    this.activeSessions.set(sessionToken, email);
-    this.verifiedUserIds.set(account.userId, {
-      verifiedId: account.verifiedId,
-      email: account.email,
-      name: account.name,
-      verifiedAt: now
-    });
+    return this.buildVerifiedResponse(account, now);
+  }
 
-    return {
-      ok: true,
-      status: 200,
-      verifiedAccount: {
-        userId: account.userId,
-        email: account.email,
-        name: account.name,
-        nativeLanguage: account.nativeLanguage,
-        bio: account.bio,
-        verifiedId: account.verifiedId,
-        isVerified: true,
-        targetLanguageCode: challenge.targetLanguageCode,
-        level: challenge.level,
-        verifiedAt: now,
-        sessionToken
+  public getAccountById(userId: string): StoredAccountRecord | null {
+    const cleanId = String(userId || '').trim();
+    if (!cleanId) return null;
+    return this.accountsById.get(cleanId) || null;
+  }
+
+  public getAccountsByEmail(email: string): StoredAccountRecord[] {
+    const cleanEmail = normalizeEmail(email);
+    if (!cleanEmail) return [];
+    const matched: StoredAccountRecord[] = [];
+    for (const acc of this.accountsById.values()) {
+      if (acc.email === cleanEmail) {
+        matched.push(acc);
       }
-    };
+    }
+    matched.sort((a, b) => (b.lastVerifiedAt || b.createdAt) - (a.lastVerifiedAt || a.createdAt));
+    return matched;
   }
 
   public getAccountByEmail(email: string): StoredAccountRecord | null {
-    const cleanEmail = normalizeEmail(email);
-    return this.accounts.get(cleanEmail) || null;
+    return this.getAccountsByEmail(email)[0] || null;
+  }
+
+  public getSessionInfo(sessionToken?: string | null): { userId: string; email: string } | null {
+    const token = String(sessionToken || '').trim();
+    if (!token) return null;
+    return this.activeSessions.get(token) || null;
+  }
+
+  public getLinkedProfilesForSession(sessionToken: string): {
+    ok: boolean;
+    status: number;
+    error?: string;
+    profiles?: LinkedAccountSummary[];
+  } {
+    const sess = this.getSessionInfo(sessionToken);
+    if (!sess) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'Active session expired. Please sign in to manage your Learner IDs.'
+      };
+    }
+    const profiles = this.getAccountsByEmail(sess.email).map((acc) => this.toLinkedAccountSummary(acc));
+    return {
+      ok: true,
+      status: 200,
+      profiles
+    };
+  }
+
+  public switchProfileWithSession(sessionToken: string, targetUserId: string, now: number = Date.now()): Step2OtpOutcome {
+    const sess = this.getSessionInfo(sessionToken);
+    if (!sess) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'Active session expired. Please sign in to switch Learner IDs.'
+      };
+    }
+    const targetAcc = this.getAccountById(targetUserId);
+    if (!targetAcc || targetAcc.email !== sess.email) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'You can only switch to Learner IDs linked to your signed-in email address.'
+      };
+    }
+    targetAcc.isVerified = true;
+    targetAcc.lastVerifiedAt = now;
+    this.saveToDisk();
+    return this.buildVerifiedResponse(targetAcc, now);
   }
 
   public hydrateAccountFromDbRow(row: {
@@ -635,7 +784,11 @@ export class ServerAuthManager {
       } catch {}
     }
 
-    const existing = this.accounts.get(cleanEmail);
+    const cleanUid = String(row.uid || '').trim();
+    const existing = cleanUid
+      ? this.accountsById.get(cleanUid)
+      : this.getAccountByEmail(cleanEmail);
+
     if (existing) {
       if (!existing.nativeLanguage && row.nativeLanguage) existing.nativeLanguage = row.nativeLanguage;
       if (!existing.targetLanguageCode && row.targetLanguageCode) existing.targetLanguageCode = row.targetLanguageCode;
@@ -651,7 +804,7 @@ export class ServerAuthManager {
     }
 
     const { salt, hash } = hashPasswordScrypt(crypto.randomBytes(24).toString('hex'));
-    const userId = row.uid || `usr_${crypto.createHash('sha256').update(cleanEmail).digest('hex').slice(0, 10)}`;
+    const userId = cleanUid || this.generateUniqueUserId(cleanEmail);
     const hydrated: StoredAccountRecord = {
       userId,
       email: cleanEmail,
@@ -662,7 +815,7 @@ export class ServerAuthManager {
       timezone: row.timezone || undefined,
       passwordSalt: salt,
       passwordHash: hash,
-      verifiedId: generateVerifiedLearnerId(cleanEmail),
+      verifiedId: this.generateUniqueVerifiedId(cleanEmail),
       isVerified: true,
       targetLanguageCode: row.targetLanguageCode || 'de',
       level: row.cefrLevel || 'B1',
@@ -670,7 +823,7 @@ export class ServerAuthManager {
       createdAt: Date.now(),
       lastVerifiedAt: Date.now()
     };
-    this.accounts.set(cleanEmail, hydrated);
+    this.accountsById.set(userId, hydrated);
     this.verifiedUserIds.set(userId, {
       verifiedId: hydrated.verifiedId,
       email: cleanEmail,
@@ -681,13 +834,15 @@ export class ServerAuthManager {
   }
 
   /**
-   * Direct login with email and password without OTP verification.
+   * Direct login with email and password (and optional userId / verifiedId when multiple IDs share an email).
    * Restores all previously saved profile preferences (nativeLanguage, targetLanguageCode, level, targetLanguages, bio, country)
    * instead of overwriting them with login-screen defaults.
    */
   public loginDirectly(params: {
     email: string;
     password: string;
+    userId?: string;
+    verifiedId?: string;
     targetLanguageCode?: string;
     level?: string;
     overridePreferences?: boolean;
@@ -712,8 +867,8 @@ export class ServerAuthManager {
       };
     }
 
-    const existing = this.accounts.get(cleanEmail);
-    if (!existing) {
+    const candidates = this.getAccountsByEmail(cleanEmail);
+    if (candidates.length === 0) {
       return {
         ok: false,
         status: 404,
@@ -721,13 +876,30 @@ export class ServerAuthManager {
       };
     }
 
-    const passwordMatches = verifyPasswordScrypt(
-      params.password,
-      existing.passwordSalt,
-      existing.passwordHash
+    const requestedUserId = String(params.userId || '').trim();
+    const requestedVerifiedId = String(params.verifiedId || '').trim().toUpperCase();
+
+    let targetCandidates = candidates;
+    if (requestedUserId || requestedVerifiedId) {
+      targetCandidates = candidates.filter(
+        (acc) =>
+          (requestedUserId && acc.userId === requestedUserId) ||
+          (requestedVerifiedId && acc.verifiedId.toUpperCase() === requestedVerifiedId)
+      );
+      if (targetCandidates.length === 0) {
+        return {
+          ok: false,
+          status: 404,
+          error: 'No matching Learner ID was found under this email address.'
+        };
+      }
+    }
+
+    const matchedWithPassword = targetCandidates.filter((acc) =>
+      verifyPasswordScrypt(params.password, acc.passwordSalt, acc.passwordHash)
     );
 
-    if (!passwordMatches) {
+    if (matchedWithPassword.length === 0) {
       return {
         ok: false,
         status: 401,
@@ -735,6 +907,16 @@ export class ServerAuthManager {
       };
     }
 
+    if (matchedWithPassword.length > 1) {
+      return {
+        ok: true,
+        status: 200,
+        requiresProfileSelection: true,
+        matchingProfiles: matchedWithPassword.map((acc) => this.toLinkedAccountSummary(acc))
+      };
+    }
+
+    const existing = matchedWithPassword[0];
     existing.isVerified = true;
     existing.lastVerifiedAt = now;
     if (params.overridePreferences) {
@@ -750,40 +932,13 @@ export class ServerAuthManager {
     }
     this.saveToDisk();
 
-    const sessionToken = `sess_${crypto.randomBytes(18).toString('hex')}`;
-    this.activeSessions.set(sessionToken, cleanEmail);
-    this.verifiedUserIds.set(existing.userId, {
-      verifiedId: existing.verifiedId,
-      email: existing.email,
-      name: existing.name,
-      verifiedAt: now
-    });
-
-    return {
-      ok: true,
-      status: 200,
-      verifiedAccount: {
-        userId: existing.userId,
-        email: existing.email,
-        name: existing.name,
-        nativeLanguage: existing.nativeLanguage,
-        bio: existing.bio,
-        country: existing.country,
-        timezone: existing.timezone,
-        verifiedId: existing.verifiedId,
-        isVerified: true,
-        targetLanguageCode: existing.targetLanguageCode,
-        level: existing.level,
-        targetLanguages: existing.targetLanguages,
-        learningStats: existing.learningStats,
-        verifiedAt: now,
-        sessionToken
-      }
-    };
+    return this.buildVerifiedResponse(existing, now);
   }
 
   /**
-   * Direct registration with email, password, and profile fields without OTP verification.
+   * Direct registration with email, password, and profile fields.
+   * Always creates a distinct Learner ID (`userId` + `verifiedId`), allowing users to create
+   * multiple independent IDs with the same email address without conflicts or overwriting.
    */
   public registerDirectly(params: {
     name: string;
@@ -826,70 +981,9 @@ export class ServerAuthManager {
       };
     }
 
-    const existing = this.accounts.get(cleanEmail);
-    if (existing) {
-      // If account already exists, check password
-      const passwordMatches = verifyPasswordScrypt(
-        params.password,
-        existing.passwordSalt,
-        existing.passwordHash
-      );
-      if (!passwordMatches) {
-        return {
-          ok: false,
-          status: 409,
-          error: 'An account with this email already exists. Please sign in with your password.'
-        };
-      }
-      existing.name = cleanName;
-      if (params.nativeLanguage) existing.nativeLanguage = params.nativeLanguage.trim();
-      if (params.bio !== undefined && params.bio.trim()) existing.bio = params.bio.trim();
-      if (params.country) existing.country = params.country.trim();
-      if (params.timezone) existing.timezone = params.timezone.trim();
-      if (params.targetLanguageCode) existing.targetLanguageCode = params.targetLanguageCode;
-      if (params.level) existing.level = params.level;
-      if (Array.isArray(params.targetLanguages) && params.targetLanguages.length > 0) {
-        existing.targetLanguages = params.targetLanguages;
-      }
-      existing.isVerified = true;
-      existing.lastVerifiedAt = now;
-      this.saveToDisk();
-
-      const sessionToken = `sess_${crypto.randomBytes(18).toString('hex')}`;
-      this.activeSessions.set(sessionToken, cleanEmail);
-      this.verifiedUserIds.set(existing.userId, {
-        verifiedId: existing.verifiedId,
-        email: existing.email,
-        name: existing.name,
-        verifiedAt: now
-      });
-
-      return {
-        ok: true,
-        status: 200,
-        verifiedAccount: {
-          userId: existing.userId,
-          email: existing.email,
-          name: existing.name,
-          nativeLanguage: existing.nativeLanguage,
-          bio: existing.bio,
-          country: existing.country,
-          timezone: existing.timezone,
-          verifiedId: existing.verifiedId,
-          isVerified: true,
-          targetLanguageCode: existing.targetLanguageCode,
-          level: existing.level,
-          targetLanguages: existing.targetLanguages,
-          learningStats: existing.learningStats,
-          verifiedAt: now,
-          sessionToken
-        }
-      };
-    }
-
     const { salt, hash } = hashPasswordScrypt(params.password);
-    const userId = `usr_${crypto.createHash('sha256').update(cleanEmail).digest('hex').slice(0, 10)}`;
-    const verifiedId = generateVerifiedLearnerId(cleanEmail);
+    const userId = this.generateUniqueUserId(cleanEmail);
+    const verifiedId = this.generateUniqueVerifiedId(cleanEmail);
 
     const created: StoredAccountRecord = {
       userId,
@@ -912,43 +1006,15 @@ export class ServerAuthManager {
       lastVerifiedAt: now
     };
 
-    this.accounts.set(cleanEmail, created);
+    this.accountsById.set(userId, created);
     this.saveToDisk();
 
-    const sessionToken = `sess_${crypto.randomBytes(18).toString('hex')}`;
-    this.activeSessions.set(sessionToken, cleanEmail);
-    this.verifiedUserIds.set(userId, {
-      verifiedId,
-      email: cleanEmail,
-      name: cleanName,
-      verifiedAt: now
-    });
-
-    return {
-      ok: true,
-      status: 200,
-      verifiedAccount: {
-        userId,
-        email: cleanEmail,
-        name: cleanName,
-        nativeLanguage: created.nativeLanguage,
-        bio: created.bio,
-        country: created.country,
-        timezone: created.timezone,
-        verifiedId,
-        isVerified: true,
-        targetLanguageCode: created.targetLanguageCode,
-        level: created.level,
-        targetLanguages: created.targetLanguages,
-        verifiedAt: now,
-        sessionToken
-      }
-    };
+    return this.buildVerifiedResponse(created, now);
   }
 
   /**
    * Direct Google Sign-In authentication without OTP verification.
-   * Preserves existing saved language preferences when returning users sign in with Google.
+   * Supports multiple IDs under the same Google email via optional userId or createNewId flag.
    */
   public googleAuthDirectly(params: {
     email: string;
@@ -956,6 +1022,8 @@ export class ServerAuthManager {
     nativeLanguage?: string;
     targetLanguageCode?: string;
     level?: string;
+    userId?: string;
+    createNewId?: boolean;
     now?: number;
   }): Step2OtpOutcome {
     const now = params.now ?? Date.now();
@@ -970,7 +1038,32 @@ export class ServerAuthManager {
     }
 
     const cleanName = String(params.name || '').trim() || deriveDisplayNameFromEmail(cleanEmail);
-    let account = this.accounts.get(cleanEmail);
+    const candidates = this.getAccountsByEmail(cleanEmail);
+    const requestedUserId = String(params.userId || '').trim();
+
+    let account: StoredAccountRecord | undefined;
+
+    if (!params.createNewId && candidates.length > 0) {
+      if (requestedUserId) {
+        account = candidates.find((acc) => acc.userId === requestedUserId);
+        if (!account) {
+          return {
+            ok: false,
+            status: 404,
+            error: 'Requested Learner ID was not found for this Google account.'
+          };
+        }
+      } else if (candidates.length > 1) {
+        return {
+          ok: true,
+          status: 200,
+          requiresProfileSelection: true,
+          matchingProfiles: candidates.map((acc) => this.toLinkedAccountSummary(acc))
+        };
+      } else {
+        account = candidates[0];
+      }
+    }
 
     if (account) {
       account.isVerified = true;
@@ -981,8 +1074,8 @@ export class ServerAuthManager {
       if (!account.level && params.level) account.level = params.level;
     } else {
       const { salt, hash } = hashPasswordScrypt(crypto.randomBytes(24).toString('hex'));
-      const userId = `usr_${crypto.createHash('sha256').update(cleanEmail).digest('hex').slice(0, 10)}`;
-      const verifiedId = generateVerifiedLearnerId(cleanEmail);
+      const userId = this.generateUniqueUserId(cleanEmail);
+      const verifiedId = this.generateUniqueVerifiedId(cleanEmail);
 
       account = {
         userId,
@@ -998,44 +1091,16 @@ export class ServerAuthManager {
         createdAt: now,
         lastVerifiedAt: now
       };
-      this.accounts.set(cleanEmail, account);
+      this.accountsById.set(userId, account);
     }
     this.saveToDisk();
 
-    const sessionToken = `sess_${crypto.randomBytes(18).toString('hex')}`;
-    this.activeSessions.set(sessionToken, cleanEmail);
-    this.verifiedUserIds.set(account.userId, {
-      verifiedId: account.verifiedId,
-      email: account.email,
-      name: account.name,
-      verifiedAt: now
-    });
-
-    return {
-      ok: true,
-      status: 200,
-      verifiedAccount: {
-        userId: account.userId,
-        email: account.email,
-        name: account.name,
-        nativeLanguage: account.nativeLanguage,
-        bio: account.bio,
-        country: account.country,
-        timezone: account.timezone,
-        verifiedId: account.verifiedId,
-        isVerified: true,
-        targetLanguageCode: account.targetLanguageCode,
-        level: account.level,
-        targetLanguages: account.targetLanguages,
-        learningStats: account.learningStats,
-        verifiedAt: now,
-        sessionToken
-      }
-    };
+    return this.buildVerifiedResponse(account, now);
   }
 
   /**
    * Direct profile update without OTP verification.
+   * Updates by `userId` first so sibling profiles sharing the same email never overwrite one another.
    */
   public updateProfileDirectly(params: {
     userId: string;
@@ -1053,6 +1118,7 @@ export class ServerAuthManager {
     const now = params.now ?? Date.now();
     const cleanEmail = normalizeEmail(params.email);
     const cleanName = String(params.name || '').trim();
+    const cleanUserId = String(params.userId || '').trim();
 
     if (cleanName.length < 2) {
       return {
@@ -1070,13 +1136,16 @@ export class ServerAuthManager {
       };
     }
 
-    const verifiedId = generateVerifiedLearnerId(cleanEmail);
-    let existing = this.accounts.get(cleanEmail);
+    let existing = cleanUserId
+      ? this.accountsById.get(cleanUserId)
+      : this.getAccountByEmail(cleanEmail) || undefined;
 
     if (!existing) {
       const { salt, hash } = hashPasswordScrypt(crypto.randomBytes(24).toString('hex'));
+      const resolvedUserId = cleanUserId || this.generateUniqueUserId(cleanEmail);
+      const verifiedId = this.generateUniqueVerifiedId(cleanEmail);
       existing = {
-        userId: params.userId || `usr_${crypto.createHash('sha256').update(cleanEmail).digest('hex').slice(0, 10)}`,
+        userId: resolvedUserId,
         email: cleanEmail,
         name: cleanName,
         nativeLanguage: params.nativeLanguage?.trim() || 'English',
@@ -1095,8 +1164,9 @@ export class ServerAuthManager {
         createdAt: now,
         lastVerifiedAt: now
       };
-      this.accounts.set(cleanEmail, existing);
+      this.accountsById.set(existing.userId, existing);
     } else {
+      existing.email = cleanEmail;
       existing.name = cleanName;
       if (params.nativeLanguage) existing.nativeLanguage = params.nativeLanguage.trim();
       if (params.bio !== undefined) existing.bio = params.bio.trim();
@@ -1112,42 +1182,20 @@ export class ServerAuthManager {
     }
     this.saveToDisk();
 
-    const sessionToken = `sess_${crypto.randomBytes(18).toString('hex')}`;
-    this.activeSessions.set(sessionToken, cleanEmail);
-    this.verifiedUserIds.set(existing.userId, {
-      verifiedId: existing.verifiedId,
-      email: cleanEmail,
-      name: cleanName,
-      verifiedAt: now
-    });
-
-    return {
-      ok: true,
-      status: 200,
-      verifiedAccount: {
-        userId: existing.userId,
-        email: cleanEmail,
-        name: cleanName,
-        nativeLanguage: existing.nativeLanguage,
-        bio: existing.bio,
-        country: existing.country,
-        timezone: existing.timezone,
-        verifiedId: existing.verifiedId,
-        isVerified: true,
-        targetLanguageCode: existing.targetLanguageCode,
-        level: existing.level,
-        targetLanguages: existing.targetLanguages,
-        learningStats: existing.learningStats,
-        verifiedAt: now,
-        sessionToken
-      }
-    };
+    return this.buildVerifiedResponse(existing, now);
   }
 
-  public updateLearningStats(email: string, stats: Record<string, any>): Record<string, any> | null {
-    const cleanEmail = normalizeEmail(email || '');
-    if (!cleanEmail) return null;
-    const existing = this.accounts.get(cleanEmail);
+  public updateLearningStats(
+    target: string | { userId?: string; email?: string },
+    stats: Record<string, any>
+  ): Record<string, any> | null {
+    const cleanUserId = typeof target === 'string' ? '' : String(target?.userId || '').trim();
+    const cleanEmail = normalizeEmail(typeof target === 'string' ? target : target?.email || '');
+    const existing = cleanUserId
+      ? this.accountsById.get(cleanUserId) || null
+      : cleanEmail
+        ? this.getAccountByEmail(cleanEmail)
+        : null;
     if (!existing) return null;
     existing.learningStats = {
       ...(existing.learningStats || {}),
@@ -1167,7 +1215,8 @@ export class ServerAuthManager {
     isVerified?: boolean;
   }): { isVerified: boolean; verifiedId: string } {
     const cleanEmail = normalizeEmail(user.email || `${user.id}@lernwelt.io`);
-    const badge = user.verifiedId || generateVerifiedLearnerId(cleanEmail);
+    const existingAcc = this.accountsById.get(user.id);
+    const badge = user.verifiedId || existingAcc?.verifiedId || this.generateUniqueVerifiedId(cleanEmail);
     if (user.isVerified) {
       this.verifiedUserIds.set(user.id, {
         verifiedId: badge,
@@ -1187,7 +1236,7 @@ export class ServerAuthManager {
   }
 
   public getVerifiedBadge(userId: string): string | null {
-    return this.verifiedUserIds.get(userId)?.verifiedId ?? null;
+    return this.verifiedUserIds.get(userId)?.verifiedId ?? this.accountsById.get(userId)?.verifiedId ?? null;
   }
 }
 

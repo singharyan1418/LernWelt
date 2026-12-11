@@ -256,7 +256,9 @@ export default function App() {
     );
   });
 
-  // Require 2-Step Password + Email OTP verification before entering the app (honoring ?autostart=1)
+  const [authSessionToken, setAuthSessionToken] = useState<string | null>(null);
+
+  // Require Login / Verified Profile before entering the app (honoring ?autostart=1)
   const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() => {
     if (isAutostart) return true;
     try {
@@ -480,12 +482,9 @@ export default function App() {
         localStorage.setItem(REAL_STREAK_STORAGE_KEY, JSON.stringify(userProfile.streak));
       }
       if (userProfile.isVerified && userProfile.verifiedId) {
-        const existingRaw = localStorage.getItem(VERIFIED_SESSION_STORAGE_KEY);
-        const existingParsed = existingRaw ? JSON.parse(existingRaw) : {};
         localStorage.setItem(
           VERIFIED_SESSION_STORAGE_KEY,
           JSON.stringify({
-            ...existingParsed,
             user: userProfile
           })
         );
@@ -641,9 +640,9 @@ export default function App() {
     selectedLanguage.code
   ]);
 
-  // Debounced sync of authentic learning stats & vocabulary to backend per verified account
+  // Debounced sync of authentic learning stats & vocabulary to backend isolated per Learner ID
   useEffect(() => {
-    if (!isLoggedIn || isAutostart || !userProfile.isVerified || !userProfile.email) return;
+    if (!isLoggedIn || isAutostart || !userProfile.isVerified || (!userProfile.id && !userProfile.email)) return;
 
     const timer = setTimeout(() => {
       const snapshot = buildPersistedStatsSnapshot(
@@ -655,6 +654,7 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          userId: latestUserProfileRef.current.id,
           email: latestUserProfileRef.current.email,
           learningStats: snapshot
         })
@@ -666,6 +666,7 @@ export default function App() {
     isLoggedIn,
     isAutostart,
     userProfile.isVerified,
+    userProfile.id,
     userProfile.email,
     userProfile.totalPracticeSeconds,
     userProfile.correctionsReceived,
@@ -678,15 +679,22 @@ export default function App() {
     vocabulary.length
   ]);
 
-  // Hydrate latest saved profile preferences & real learningStats from server auth store on mount
+  // Hydrate latest saved profile preferences & real learningStats from server auth store per Learner ID
   useEffect(() => {
-    if (!isLoggedIn || isAutostart || !userProfile?.email) return;
-    fetch(`/api/auth/profile?email=${encodeURIComponent(userProfile.email)}`)
+    if (!isLoggedIn || isAutostart || (!userProfile?.id && !userProfile?.email)) return;
+    const expectedId = userProfile.id;
+    const qs = new URLSearchParams();
+    if (userProfile.id) qs.set('userId', userProfile.id);
+    if (userProfile.email) qs.set('email', userProfile.email);
+
+    fetch(`/api/auth/profile?${qs.toString()}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         const srv = data?.profile;
         const srvStats = data?.learningStats as PersistedLearningStats | undefined;
         if (!srv) return;
+        if (expectedId && srv.userId && srv.userId !== expectedId) return;
+        if (latestUserProfileRef.current.id && srv.userId && srv.userId !== latestUserProfileRef.current.id) return;
 
         let resolvedVocab = latestVocabularyRef.current;
         if (srvStats && srvStats.statsSource === 'real' && Array.isArray(srvStats.vocabulary)) {
@@ -700,6 +708,7 @@ export default function App() {
         }
 
         setUserProfile((prev) => {
+          if (srv.userId && prev.id && srv.userId !== prev.id) return prev;
           const mergedTargets =
             Array.isArray(srv.targetLanguages) && srv.targetLanguages.length > 0
               ? srv.targetLanguages
@@ -712,9 +721,9 @@ export default function App() {
               (srvStats.streak?.totalXp || 0) > (prev.streak?.totalXp || 0) ||
               (srvStats.streak?.streakDays || 0) > (prev.streak?.streakDays || 0));
 
-          const resolvedNative =
-            getStoredNativeLanguage() ||
-            normalizeNativeLanguage(srv.nativeLanguage || prev.nativeLanguage);
+          const resolvedNative = normalizeNativeLanguage(
+            srv.nativeLanguage || getStoredNativeLanguage() || prev.nativeLanguage
+          );
 
           const baseNext: UserProfile = {
             ...prev,
@@ -757,7 +766,7 @@ export default function App() {
         }
       })
       .catch(() => {});
-  }, [isLoggedIn, isAutostart, userProfile.email]);
+  }, [isLoggedIn, isAutostart, userProfile.id, userProfile.email]);
 
   // Sync public directory rooms ("Create Room"), personal teachers, and 1-on-1 lesson bookings from server
   useEffect(() => {
@@ -1016,20 +1025,22 @@ export default function App() {
 
     setIsLoggedIn(true);
     setShowOnboarding(false);
+    setAuthSessionToken(sessionToken || null);
     try {
       localStorage.setItem(REAL_STATS_MIGRATED_KEY, '1');
       localStorage.setItem('lernwelt_vocab_deck', JSON.stringify(restoredVocab));
       localStorage.setItem(SEEN_CORRECTIONS_STORAGE_KEY, JSON.stringify(Array.from(restoredSeen)));
       if (sanitizedProfile.streak) {
         localStorage.setItem(REAL_STREAK_STORAGE_KEY, JSON.stringify(sanitizedProfile.streak));
+      } else {
+        localStorage.removeItem(REAL_STREAK_STORAGE_KEY);
       }
       localStorage.setItem(SELECTED_LANG_STORAGE_KEY, targetLanguage.code);
       localStorage.setItem('lernwelt_user', JSON.stringify(sanitizedProfile));
       localStorage.setItem(
         VERIFIED_SESSION_STORAGE_KEY,
         JSON.stringify({
-          user: sanitizedProfile,
-          sessionToken: sessionToken || `sess_${Date.now()}`
+          user: sanitizedProfile
         })
       );
     } catch {}
@@ -1051,6 +1062,7 @@ export default function App() {
       localStorage.removeItem('lernwelt_vocab_deck');
       localStorage.removeItem(SEEN_CORRECTIONS_STORAGE_KEY);
     } catch {}
+    setAuthSessionToken(null);
     seenCorrectionIdsRef.current = new Set();
     setVocabulary([]);
     setIsRandomMatchActive(false);
@@ -2325,6 +2337,9 @@ export default function App() {
         {activeTab === 'profile' && (
           <ProfileView
             userProfile={userProfile}
+            sessionToken={authSessionToken}
+            onSessionTokenIssued={setAuthSessionToken}
+            onSwitchToVerifiedAccount={handleLoginSuccess}
             theme={theme}
             onChangeTheme={handleChangeTheme}
             audioNotificationsEnabled={audioNotificationsEnabled}

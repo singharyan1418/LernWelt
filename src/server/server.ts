@@ -61,6 +61,8 @@ import { AuthRequest, requireAuth } from '../middleware/auth.ts';
 import {
   getOrCreateUser,
   getUserProfileFromDbByEmail,
+  getUserProfileFromDbByUid,
+  getUserProfilesFromDbByEmail,
   upsertAppUserProfile
 } from '../db/users.ts';
 import {
@@ -547,20 +549,22 @@ app.delete('/api/study-tasks/:id', requireAuth, async (req: AuthRequest, res: Re
   }
 });
 
-// Direct email & password Sign In without OTP (restores saved languages & profile details)
+// Direct email & password Sign In without OTP (restores saved languages & supports multiple Learner IDs per email)
 app.post('/api/auth/login', async (req: Request, res: Response) => {
   try {
     const {
       email = '',
       password = '',
+      userId,
+      verifiedId,
       targetLanguageCode,
       level,
       overridePreferences = false
     } = req.body || {};
 
-    if (typeof email === 'string' && email.trim() && !serverAuth.getAccountByEmail(email)) {
-      const dbRow = await getUserProfileFromDbByEmail(email);
-      if (dbRow) {
+    if (typeof email === 'string' && email.trim() && serverAuth.getAccountsByEmail(email).length === 0) {
+      const dbRows = await getUserProfilesFromDbByEmail(email);
+      for (const dbRow of dbRows) {
         serverAuth.hydrateAccountFromDbRow(dbRow);
       }
     }
@@ -568,10 +572,20 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     const result = serverAuth.loginDirectly({
       email,
       password,
+      userId,
+      verifiedId,
       targetLanguageCode,
       level,
       overridePreferences: Boolean(overridePreferences)
     });
+
+    if (result.ok && result.requiresProfileSelection && result.matchingProfiles) {
+      return res.json({
+        ok: true,
+        requiresProfileSelection: true,
+        matchingProfiles: result.matchingProfiles
+      });
+    }
 
     if (!result.ok || !result.verifiedAccount) {
       return res.status(result.status || 401).json({ error: result.error || 'Login failed.' });
@@ -648,14 +662,22 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
   }
 });
 
-// Direct Google OAuth login without OTP (preserves saved language preferences for returning users)
+// Direct Google OAuth login without OTP (preserves saved language preferences & supports multiple IDs per email)
 app.post('/api/auth/google-auth', async (req: Request, res: Response) => {
   try {
-    const { email = '', name = '', nativeLanguage, targetLanguageCode = 'de', level = 'B1' } = req.body || {};
+    const {
+      email = '',
+      name = '',
+      nativeLanguage,
+      targetLanguageCode = 'de',
+      level = 'B1',
+      userId,
+      createNewId = false
+    } = req.body || {};
 
-    if (typeof email === 'string' && email.trim() && !serverAuth.getAccountByEmail(email)) {
-      const dbRow = await getUserProfileFromDbByEmail(email);
-      if (dbRow) {
+    if (typeof email === 'string' && email.trim() && serverAuth.getAccountsByEmail(email).length === 0) {
+      const dbRows = await getUserProfilesFromDbByEmail(email);
+      for (const dbRow of dbRows) {
         serverAuth.hydrateAccountFromDbRow(dbRow);
       }
     }
@@ -665,8 +687,18 @@ app.post('/api/auth/google-auth', async (req: Request, res: Response) => {
       name,
       nativeLanguage,
       targetLanguageCode,
-      level
+      level,
+      userId,
+      createNewId: Boolean(createNewId)
     });
+
+    if (result.ok && result.requiresProfileSelection && result.matchingProfiles) {
+      return res.json({
+        ok: true,
+        requiresProfileSelection: true,
+        matchingProfiles: result.matchingProfiles
+      });
+    }
 
     if (!result.ok || !result.verifiedAccount) {
       return res.status(result.status || 400).json({ error: result.error || 'Google login failed.' });
@@ -729,18 +761,29 @@ app.post('/api/auth/update-profile', async (req: Request, res: Response) => {
   }
 });
 
-// Retrieve saved profile preferences by email
+// Retrieve saved profile preferences & learningStats by userId (preferred) or email
 app.get('/api/auth/profile', async (req: Request, res: Response) => {
   try {
+    const userId = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
     const email = typeof req.query.email === 'string' ? req.query.email.trim().toLowerCase() : '';
-    if (!email) {
-      return res.status(400).json({ error: 'Email query parameter is required.' });
+    if (!userId && !email) {
+      return res.status(400).json({ error: 'userId or email query parameter is required.' });
     }
-    let acc = serverAuth.getAccountByEmail(email);
-    if (!acc) {
-      const dbRow = await getUserProfileFromDbByEmail(email);
-      if (dbRow) {
-        acc = serverAuth.hydrateAccountFromDbRow(dbRow);
+
+    let acc = userId ? serverAuth.getAccountById(userId) : null;
+    if (!acc && userId) {
+      const dbByUid = await getUserProfileFromDbByUid(userId);
+      if (dbByUid) {
+        acc = serverAuth.hydrateAccountFromDbRow(dbByUid);
+      }
+    }
+    if (!acc && !userId && email) {
+      acc = serverAuth.getAccountByEmail(email);
+      if (!acc) {
+        const dbRow = await getUserProfileFromDbByEmail(email);
+        if (dbRow) {
+          acc = serverAuth.hydrateAccountFromDbRow(dbRow);
+        }
       }
     }
     if (!acc) {
@@ -760,12 +803,82 @@ app.get('/api/auth/profile', async (req: Request, res: Response) => {
         targetLanguageCode: acc.targetLanguageCode,
         level: acc.level,
         targetLanguages: acc.targetLanguages
-      }
+      },
+      learningStats: acc.learningStats
     });
   } catch (err) {
     console.error('[Server Auth] Profile lookup error:', err);
     return res.status(500).json({ error: 'Unable to load saved profile.' });
   }
+});
+
+// Persist learningStats & vocabulary isolated per Learner ID (userId preferred)
+app.post('/api/auth/stats', async (req: Request, res: Response) => {
+  try {
+    const { userId = '', email = '', learningStats } = req.body || {};
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+
+    if (!cleanUserId && !cleanEmail) {
+      return res.status(400).json({ error: 'userId or email is required.' });
+    }
+    if (!learningStats || typeof learningStats !== 'object' || Array.isArray(learningStats)) {
+      return res.status(400).json({ error: 'Valid learningStats object is required.' });
+    }
+
+    if (cleanUserId && !serverAuth.getAccountById(cleanUserId)) {
+      const dbRow = await getUserProfileFromDbByUid(cleanUserId);
+      if (dbRow) {
+        serverAuth.hydrateAccountFromDbRow(dbRow);
+      }
+    }
+
+    const updated = serverAuth.updateLearningStats(
+      { userId: cleanUserId || undefined, email: cleanEmail || undefined },
+      learningStats
+    );
+    if (!updated) {
+      return res.status(404).json({ error: 'Learner account not found.' });
+    }
+    return res.json({ ok: true, learningStats: updated });
+  } catch (err) {
+    console.error('[Server Auth] Learning stats save error:', err);
+    return res.status(500).json({ error: 'Unable to save learning stats right now.' });
+  }
+});
+
+// Session-authenticated listing of all Learner IDs linked to the signed-in session's email
+app.get('/api/auth/linked-ids', (req: Request, res: Response) => {
+  const token = extractBearerToken(req);
+  if (!token) {
+    return res.status(401).json({ error: 'Missing Authorization Bearer session token.' });
+  }
+  const result = serverAuth.getLinkedProfilesForSession(token);
+  if (!result.ok || !result.profiles) {
+    return res.status(result.status || 401).json({ error: result.error || 'Session invalid.' });
+  }
+  return res.json({ ok: true, profiles: result.profiles });
+});
+
+// Session-authenticated instant switching between Learner IDs on the same email
+app.post('/api/auth/switch-profile', (req: Request, res: Response) => {
+  const token = extractBearerToken(req);
+  if (!token) {
+    return res.status(401).json({ error: 'Missing Authorization Bearer session token.' });
+  }
+  const targetUserId = typeof req.body?.targetUserId === 'string' ? req.body.targetUserId.trim() : '';
+  if (!targetUserId) {
+    return res.status(400).json({ error: 'targetUserId is required.' });
+  }
+  const result = serverAuth.switchProfileWithSession(token, targetUserId);
+  if (!result.ok || !result.verifiedAccount) {
+    return res.status(result.status || 403).json({ error: result.error || 'Cannot switch Learner ID.' });
+  }
+  syncVerifiedAccountToCloudSql(result.verifiedAccount);
+  return res.json({
+    ok: true,
+    verifiedAccount: result.verifiedAccount
+  });
 });
 
 // Backward-compatible endpoints that direct-authenticate without OTP
@@ -774,6 +887,8 @@ app.post('/api/auth/verify-credentials', async (req: Request, res: Response) => 
     const {
       email = '',
       password = '',
+      userId,
+      verifiedId,
       mode = 'signin',
       name = '',
       nativeLanguage = '',
@@ -805,9 +920,18 @@ app.post('/api/auth/verify-credentials', async (req: Request, res: Response) => 
       const result = serverAuth.loginDirectly({
         email,
         password,
+        userId,
+        verifiedId,
         targetLanguageCode,
         level
       });
+      if (result.ok && result.requiresProfileSelection && result.matchingProfiles) {
+        return res.json({
+          ok: true,
+          requiresProfileSelection: true,
+          matchingProfiles: result.matchingProfiles
+        });
+      }
       if (!result.ok || !result.verifiedAccount) {
         return res.status(result.status || 401).json({ error: result.error || 'Sign in failed.' });
       }
@@ -877,10 +1001,6 @@ app.post('/api/auth/verify-otp', (req: Request, res: Response) => {
   if (step2.ok && step2.verifiedAccount) {
     return res.json({ ok: true, verifiedAccount: step2.verifiedAccount });
   }
-  const account = serverAuth.loginDirectly({ email, password: 'legacy-bypass-handled' });
-  if (account.ok && account.verifiedAccount) {
-    return res.json({ ok: true, verifiedAccount: account.verifiedAccount });
-  }
   return res.status(step2.status || 400).json({ error: step2.error || 'Verification failed.' });
 });
 
@@ -898,9 +1018,9 @@ app.post('/api/auth/sync-verified-session', async (req: Request, res: Response) 
   });
 
   if (user.email) {
-    const existingAcc = serverAuth.getAccountByEmail(user.email);
+    const existingAcc = serverAuth.getAccountById(user.id);
     if (!existingAcc) {
-      const dbRow = await getUserProfileFromDbByEmail(user.email);
+      const dbRow = await getUserProfileFromDbByUid(user.id);
       if (dbRow) {
         serverAuth.hydrateAccountFromDbRow(dbRow);
       } else {
@@ -2008,7 +2128,7 @@ function savePersistedTeacherPasses() {
 function resolveTeacherPassesForUser(userId?: string, userEmail?: string): TeacherAccessPass[] {
   const cleanId = String(userId || '').trim().toLowerCase();
   const cleanEmail = String(userEmail || '').trim().toLowerCase();
-  if (cleanId && teacherAccessPasses.has(cleanId)) {
+  if (cleanId) {
     return teacherAccessPasses.get(cleanId) || [];
   }
   if (cleanEmail) {

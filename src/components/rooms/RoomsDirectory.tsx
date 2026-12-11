@@ -28,10 +28,11 @@ import {
 import { localizeLanguageName, t } from '../../services/uiLocalization';
 import {
   buildRoomInviteUrl,
+  filterDirectoryRooms,
   findRoomByCode,
   generateUniqueRoomCode,
-  isDirectoryVisibleRoom,
   normalizeRoomJoinInput,
+  resolveRoomDirectoryLanguageFilter,
   resolveRoomFromId
 } from '../../services/roomSessionUtils';
 import { BRAND_IMAGES } from '../../utils/brandAssets';
@@ -77,7 +78,9 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
 }) => {
   const uiLang = userProfile.nativeLanguage;
   const [searchTerm, setSearchTerm] = useState(externalSearchQuery || '');
-  const [filterLanguage, setFilterLanguage] = useState<string>('all');
+  const [filterLanguage, setFilterLanguage] = useState<string>(() =>
+    resolveRoomDirectoryLanguageFilter(selectedLanguage)
+  );
   const [filterLevel, setFilterLevel] = useState<string>('all');
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [joinRoomCode, setJoinRoomCode] = useState('');
@@ -85,6 +88,11 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
   const [heroImgError, setHeroImgError] = useState(false);
   const [failedRoomPhotos, setFailedRoomPhotos] = useState<Record<string, boolean>>({});
   const [isJoiningByCode, setIsJoiningByCode] = useState(false);
+
+  // Sync rooms filter whenever the header target language selection changes
+  useEffect(() => {
+    setFilterLanguage(resolveRoomDirectoryLanguageFilter(selectedLanguage));
+  }, [selectedLanguage.code, selectedLanguage.name]);
 
   // Sync external header search into directory search
   useEffect(() => {
@@ -215,29 +223,10 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
     onCreateCustomRoom(adhocRoom);
   };
 
-  const filteredRooms = rooms.filter((room) => {
-    if (!isDirectoryVisibleRoom(room)) {
-      return false;
-    }
-
-    const matchesSearch =
-      room.title.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      room.languageName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      room.currentTopic.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      room.host.name.toLowerCase().includes(searchTerm.toLowerCase());
-
-    const matchesLang =
-      filterLanguage === 'all'
-        ? true
-        : room.languageName.toLowerCase() === filterLanguage.toLowerCase() ||
-          room.languageCode.toLowerCase() === filterLanguage.toLowerCase();
-
-    const matchesLevel =
-      filterLevel === 'all'
-        ? true
-        : room.levelRange.toLowerCase().includes(filterLevel.toLowerCase());
-
-    return matchesSearch && matchesLang && matchesLevel;
+  const filteredRooms = filterDirectoryRooms(rooms, {
+    searchTerm,
+    filterLanguage,
+    filterLevel
   });
 
   const handleCreateRoomSubmit = (e: React.FormEvent) => {
