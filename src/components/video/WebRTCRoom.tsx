@@ -89,6 +89,7 @@ interface WebRTCRoomProps {
   compactViewportOffset?: boolean;
   chatHeaderTitle?: string;
   audioNotificationsEnabled?: boolean;
+  onTeacherPassRequired?: (teacherId: string | null) => void;
 }
 
 export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
@@ -103,7 +104,8 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
   onBackToRooms,
   compactViewportOffset = false,
   chatHeaderTitle,
-  audioNotificationsEnabled
+  audioNotificationsEnabled,
+  onTeacherPassRequired
 }) => {
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const participantsScrollRef = useRef<HTMLDivElement | null>(null);
@@ -116,6 +118,10 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
   const seenAudioMessageIdsRef = useRef<Set<string>>(new Set());
   const audioNotificationsEnabledRef = useRef<boolean | undefined>(audioNotificationsEnabled);
   audioNotificationsEnabledRef.current = audioNotificationsEnabled;
+  const onTeacherPassRequiredRef = useRef<((teacherId: string | null) => void) | undefined>(
+    onTeacherPassRequired
+  );
+  onTeacherPassRequiredRef.current = onTeacherPassRequired;
 
   const [mediaJoinMode, setMediaJoinMode] = useState<MediaJoinMode>('not-started');
   const [activeRoomMeta, setActiveRoomMeta] = useState<LanguageRoom>(currentRoom);
@@ -233,6 +239,10 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
       setActiveReactions((prev) => upsertVideoReaction(prev, incomingReaction, Date.now()));
     });
 
+    manager.setOnTeacherPassRequired((teacherId) => {
+      onTeacherPassRequiredRef.current?.(teacherId);
+    });
+
     manager.setOnChatMessage((incomingMsg) => {
       const normalized = mergeChatMessages([], incomingMsg, userProfile.id, myPeerId)[0];
       setChatMessages(prev => mergeChatMessages(prev, incomingMsg, userProfile.id, myPeerId));
@@ -264,10 +274,21 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
     });
 
     // Fetch persistent room chat history via HTTP so late joiners see earlier group messages immediately
-    fetch(`/api/rooms/${encodeURIComponent(currentRoom.id)}/messages`)
-      .then(res => res.json())
+    const msgQuery = new URLSearchParams({
+      userId: userProfile.id,
+      ...(userProfile.email ? { email: userProfile.email } : {})
+    });
+    fetch(`/api/rooms/${encodeURIComponent(currentRoom.id)}/messages?${msgQuery.toString()}`)
+      .then(async (res) => {
+        if (res.status === 402) {
+          const errData = await res.json().catch(() => ({}));
+          onTeacherPassRequiredRef.current?.(errData?.teacherId || null);
+          return null;
+        }
+        return res.json();
+      })
       .then(data => {
-        if (Array.isArray(data.messages)) {
+        if (data && Array.isArray(data.messages)) {
           data.messages.forEach((m: ChatMessage) => {
             if (m?.id) seenAudioMessageIdsRef.current.add(m.id);
           });

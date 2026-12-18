@@ -44,7 +44,7 @@ export const INITIAL_PERSONAL_TEACHERS: PersonalTeacher[] = [
     nextAvailableSlots: ['Today · 17:00', 'Today · 19:30', 'Tomorrow · 10:00'],
     bio: 'Structured 1-on-1 German coaching tailored to your speaking speed. We untangle cases, word order, and Goethe B1–C1 speaking tasks step by step.',
     lessonFocus: 'Live speaking diagnostics, dative/accusative mastery, and natural DACH phrasing',
-    accessLabel: '₹999 / Month Pass'
+    accessLabel: '₹1 / Month Pass'
   },
   {
     id: 'teacher_es_mateo',

@@ -470,10 +470,9 @@ export function filterDirectoryVisibleRooms(rooms: ReadonlyArray<LanguageRoom>):
 }
 
 export function resolveRoomDirectoryLanguageFilter(
-  selectedLanguage?: Pick<LanguageInfo, 'name' | 'code'> | null
+  _selectedLanguage?: Pick<LanguageInfo, 'name' | 'code'> | null
 ): string {
-  const name = selectedLanguage?.name?.trim();
-  return name ? name : 'all';
+  return 'all';
 }
 
 export function filterDirectoryRooms(

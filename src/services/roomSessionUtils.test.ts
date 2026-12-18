@@ -618,30 +618,30 @@ test('video reaction helpers deduplicate dual deliveries, cap per tile, scatter 
   assert.equal(endPruned.length, 0);
 });
 
-test('resolveRoomDirectoryLanguageFilter and filterDirectoryRooms default to selected language and allow All Languages override', () => {
+test('resolveRoomDirectoryLanguageFilter and filterDirectoryRooms show all chat rooms by default regardless of header language selection', () => {
   const german = SUPPORTED_LANGUAGES.find((l) => l.code === 'de')!;
   const spanish = SUPPORTED_LANGUAGES.find((l) => l.code === 'es')!;
 
-  assert.equal(resolveRoomDirectoryLanguageFilter(german), 'German');
-  assert.equal(resolveRoomDirectoryLanguageFilter(spanish), 'Spanish');
+  assert.equal(resolveRoomDirectoryLanguageFilter(german), 'all');
+  assert.equal(resolveRoomDirectoryLanguageFilter(spanish), 'all');
   assert.equal(resolveRoomDirectoryLanguageFilter(null), 'all');
 
-  const germanOnly = filterDirectoryRooms(LANGUAGE_ROOMS, {
+  const defaultRooms = filterDirectoryRooms(LANGUAGE_ROOMS, {
     filterLanguage: resolveRoomDirectoryLanguageFilter(german)
+  });
+  assert.equal(defaultRooms.length, LANGUAGE_ROOMS.length);
+
+  const germanOnly = filterDirectoryRooms(LANGUAGE_ROOMS, {
+    filterLanguage: 'German'
   });
   assert.equal(germanOnly.length, 1);
   assert.equal(germanOnly[0].languageName, 'German');
 
   const spanishOnly = filterDirectoryRooms(LANGUAGE_ROOMS, {
-    filterLanguage: resolveRoomDirectoryLanguageFilter(spanish)
+    filterLanguage: 'Spanish'
   });
   assert.equal(spanishOnly.length, 1);
   assert.equal(spanishOnly[0].languageName, 'Spanish');
-
-  const allRooms = filterDirectoryRooms(LANGUAGE_ROOMS, {
-    filterLanguage: 'all'
-  });
-  assert.equal(allRooms.length, LANGUAGE_ROOMS.length);
 
   const levelFilteredAll = filterDirectoryRooms(LANGUAGE_ROOMS, {
     filterLanguage: 'all',

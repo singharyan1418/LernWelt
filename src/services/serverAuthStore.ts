@@ -23,6 +23,7 @@ export interface StoredAccountRecord {
   bio?: string;
   country?: string;
   timezone?: string;
+  avatarUrl?: string;
   passwordSalt: string;
   passwordHash: string;
   verifiedId: string;
@@ -93,6 +94,7 @@ export interface Step2OtpOutcome {
     bio?: string;
     country?: string;
     timezone?: string;
+    avatarUrl?: string;
     verifiedId: string;
     isVerified: true;
     targetLanguageCode: string;
@@ -251,6 +253,7 @@ export class ServerAuthManager {
         bio: account.bio,
         country: account.country,
         timezone: account.timezone,
+        avatarUrl: account.avatarUrl,
         verifiedId: account.verifiedId,
         isVerified: true,
         targetLanguageCode: account.targetLanguageCode,
@@ -1110,6 +1113,7 @@ export class ServerAuthManager {
     bio?: string;
     country?: string;
     timezone?: string;
+    avatarUrl?: string;
     targetLanguageCode?: string;
     level?: string;
     targetLanguages?: StoredTargetLanguage[];
@@ -1152,6 +1156,7 @@ export class ServerAuthManager {
         bio: params.bio?.trim(),
         country: params.country?.trim(),
         timezone: params.timezone?.trim(),
+        avatarUrl: params.avatarUrl?.trim() || undefined,
         passwordSalt: salt,
         passwordHash: hash,
         verifiedId,
@@ -1172,6 +1177,7 @@ export class ServerAuthManager {
       if (params.bio !== undefined) existing.bio = params.bio.trim();
       if (params.country) existing.country = params.country.trim();
       if (params.timezone) existing.timezone = params.timezone.trim();
+      if (params.avatarUrl !== undefined) existing.avatarUrl = params.avatarUrl.trim() || undefined;
       if (params.targetLanguageCode) existing.targetLanguageCode = params.targetLanguageCode;
       if (params.level) existing.level = params.level;
       if (Array.isArray(params.targetLanguages) && params.targetLanguages.length > 0) {

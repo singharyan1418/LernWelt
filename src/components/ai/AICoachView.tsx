@@ -4,20 +4,17 @@ import {
   Bot,
   Send,
   Volume2,
-  BookPlus,
   RotateCcw,
   Languages,
-  CheckCircle2,
-  MessageSquare,
   Mic,
   MicOff,
   Copy,
   Check,
   Sparkles,
-  Zap,
   GraduationCap,
   Coffee,
-  BookOpen
+  BookOpen,
+  AlertCircle
 } from 'lucide-react';
 import { CEFRLevel, LanguageInfo, UserProfile, VocabularyWord } from '../../types';
 import { AICoachModelId, chatWithAICoachStream } from '../../services/aiService';
@@ -26,7 +23,7 @@ import { localizeLanguageName, normalizeNativeLanguage, t } from '../../services
 interface AICoachViewProps {
   selectedLanguage: LanguageInfo;
   userProfile: UserProfile;
-  onSaveToVocabDeck: (item: Partial<VocabularyWord>) => void;
+  onSaveToVocabDeck?: (item: Partial<VocabularyWord>) => void;
   onCorrectionReceived?: (event: { id: string; count: number }) => void;
 }
 
@@ -192,7 +189,6 @@ const COACH_ROLES: CoachRoleConfig[] = [
 export const AICoachView: React.FC<AICoachViewProps> = ({
   selectedLanguage,
   userProfile,
-  onSaveToVocabDeck,
   onCorrectionReceived
 }) => {
   const uiLang = userProfile.nativeLanguage || 'English';
@@ -231,18 +227,10 @@ export const AICoachView: React.FC<AICoachViewProps> = ({
   const [isSending, setIsSending] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [savedMsgIds, setSavedMsgIds] = useState<Record<string, boolean>>({});
-  const [quickSuggestions, setQuickSuggestions] = useState<string[]>(() =>
-    currentRoleConfig.starters(selectedLanguage.name)
-  );
+  const [coachError, setCoachError] = useState<string | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const recognitionRef = useRef<any>(null);
-
-  // Update suggestions when role or language changes
-  useEffect(() => {
-    setQuickSuggestions(currentRoleConfig.starters(selectedLanguage.name));
-  }, [activeRole, selectedLanguage.name]);
 
   // Smooth scroll to latest message
   useEffect(() => {
@@ -284,6 +272,7 @@ export const AICoachView: React.FC<AICoachViewProps> = ({
     const aiReplyId = `ai_${Date.now()}`;
     setMessages(nextHistory);
     setInputText('');
+    setCoachError(null);
     setIsSending(true);
     setStreamingMsgId(null);
 
@@ -335,9 +324,6 @@ export const AICoachView: React.FC<AICoachViewProps> = ({
           ? prev.map((m) => (m.id === aiReplyId ? finalMsg : m))
           : [...prev, finalMsg];
       });
-      if (response.suggestions && response.suggestions.length > 0) {
-        setQuickSuggestions(response.suggestions.slice(0, 3));
-      }
       const replyLines = response.replyText.split('\n');
       const explicitCrossCount = replyLines.filter(
         (line) => line.includes('❌') || /^\s*\*{0,2}(incorrect|mistake)\s*:/i.test(line)
@@ -351,6 +337,10 @@ export const AICoachView: React.FC<AICoachViewProps> = ({
       if (hasCorrectionBlock > 0) {
         onCorrectionReceived?.({ id: aiReplyId, count: hasCorrectionBlock });
       }
+    } catch (err: any) {
+      const errorMessage =
+        err?.message || 'Unable to get an AI response right now. Please try again.';
+      setCoachError(errorMessage);
     } finally {
       setIsSending(false);
       setStreamingMsgId(null);
@@ -433,6 +423,7 @@ export const AICoachView: React.FC<AICoachViewProps> = ({
   };
 
   const handleResetChat = () => {
+    setCoachError(null);
     setMessages([
       {
         id: `ai_reset_${Date.now()}`,
@@ -449,7 +440,6 @@ export const AICoachView: React.FC<AICoachViewProps> = ({
         roleUsed: activeRole
       }
     ]);
-    setQuickSuggestions(currentRoleConfig.starters(selectedLanguage.name));
   };
 
   const renderFormattedAiText = (raw: string) => {
@@ -545,7 +535,6 @@ export const AICoachView: React.FC<AICoachViewProps> = ({
         >
           {messages.map((msg) => {
             const isUser = msg.sender === 'user';
-            const isSaved = Boolean(savedMsgIds[msg.id]);
             const isCopied = copiedId === msg.id;
 
             return (
@@ -612,36 +601,6 @@ export const AICoachView: React.FC<AICoachViewProps> = ({
                           )}
                         </button>
                       </div>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const firstLine = msg.text.split('\n')[0].replace(/[*•#]/g, '').slice(0, 60).trim();
-                          onSaveToVocabDeck({
-                            word: firstLine || `${selectedLanguage.name} Phrase`,
-                            translation: `AI Coach Note (${selectedLanguage.name})`,
-                            language: selectedLanguage.name,
-                            cefrLevel: userLevel,
-                            contextSentence: msg.text.slice(0, 180),
-                            tags: ['AI Coach', currentRoleConfig.label]
-                          });
-                          setSavedMsgIds((prev) => ({ ...prev, [msg.id]: true }));
-                        }}
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 dark:text-[#9BA6B2] hover:text-emerald-700 dark:hover:text-emerald-300 transition-colors cursor-pointer whitespace-nowrap"
-                        title={t('coach.saveWord', uiLang)}
-                      >
-                        {isSaved ? (
-                          <>
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                            <span className="text-emerald-600 dark:text-emerald-400">{t('coach.savedBonus', uiLang)}</span>
-                          </>
-                        ) : (
-                          <>
-                            <BookPlus className="w-3.5 h-3.5" />
-                            <span>{t('coach.saveWord', uiLang)}</span>
-                          </>
-                        )}
-                      </button>
                     </div>
                   )}
                 </div>
@@ -660,24 +619,16 @@ export const AICoachView: React.FC<AICoachViewProps> = ({
             </div>
           )}
 
-          <div ref={chatEndRef} />
-        </div>
+          {coachError && (
+            <div className="flex justify-start">
+              <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl px-4 py-3 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{coachError}</span>
+              </div>
+            </div>
+          )}
 
-        {/* Starter / Quick Prompt Chips */}
-        <div className="px-4 py-2.5 bg-slate-50 dark:bg-[#10151D] border-t border-slate-200 dark:border-[#293342] flex items-center gap-2 overflow-x-auto scrollbar-none">
-          <MessageSquare className="w-3.5 h-3.5 text-slate-400 dark:text-[#9BA6B2] shrink-0" />
-          <span className="text-[11px] text-slate-500 dark:text-[#9BA6B2] shrink-0 font-medium">{t('coach.suggestions', uiLang)}</span>
-          {quickSuggestions.map((prompt, idx) => (
-            <button
-              key={idx}
-              type="button"
-              disabled={isSending}
-              onClick={() => sendMessageToAi(prompt)}
-              className="px-3 py-1.5 rounded-md bg-white dark:bg-[#1B2430] hover:bg-slate-100 dark:hover:bg-[#232F3F] border border-slate-300 dark:border-[#293342] text-xs text-slate-700 dark:text-[#F0F2F5] hover:text-slate-900 dark:hover:text-[#F0F2F5] transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
-            >
-              {prompt}
-            </button>
-          ))}
+          <div ref={chatEndRef} />
         </div>
 
         {/* Message Input Form */}

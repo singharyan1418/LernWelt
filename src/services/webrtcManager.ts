@@ -166,6 +166,7 @@ export class WebRTCManager {
   private onChatHistoryCallback: ((messages: ChatMessage[]) => void) | null = null;
   private onRoomMetaCallback: ((room: LanguageRoom) => void) | null = null;
   private onReactionCallback: ((reaction: VideoReactionItem) => void) | null = null;
+  private onTeacherPassRequiredCallback: ((teacherId: string | null) => void) | null = null;
   private logs: string[] = [];
 
   private isCameraOn: boolean = false;
@@ -216,6 +217,10 @@ export class WebRTCManager {
 
   public setOnReaction(cb: (reaction: VideoReactionItem) => void) {
     this.onReactionCallback = cb;
+  }
+
+  public setOnTeacherPassRequired(cb: (teacherId: string | null) => void) {
+    this.onTeacherPassRequiredCallback = cb;
   }
 
   public updatePresentationNote(note: string) {
@@ -459,6 +464,7 @@ export class WebRTCManager {
           isScreenSharing: this.isScreenOn,
           user: {
             id: this.currentUser.id,
+            email: this.currentUser.email,
             name: this.currentUser.name,
             avatarUrl: this.currentUser.avatarUrl,
             device: isMobileDevice ? 'mobile' : 'desktop'
@@ -475,6 +481,7 @@ export class WebRTCManager {
           isScreenSharing: this.isScreenOn,
           user: {
             id: this.currentUser.id,
+            email: this.currentUser.email,
             name: this.currentUser.name,
             avatarUrl: this.currentUser.avatarUrl,
             device: isMobileDevice ? 'mobile' : 'desktop'
@@ -528,7 +535,9 @@ export class WebRTCManager {
     const enriched = {
       ...msg,
       roomId: msg.roomId || this.roomId,
-      senderId: this.peerId
+      senderId: this.peerId,
+      userId: msg.userId || this.currentUser.id,
+      ...(this.currentUser.email ? { userEmail: this.currentUser.email } : {})
     };
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -543,7 +552,14 @@ export class WebRTCManager {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(enriched)
-      }).catch(err => console.warn('HTTP signal fallback error:', err));
+      })
+        .then(async (res) => {
+          if (res.status === 402 && this.onTeacherPassRequiredCallback) {
+            const data = await res.json().catch(() => ({}));
+            this.onTeacherPassRequiredCallback(data?.teacherId || null);
+          }
+        })
+        .catch(err => console.warn('HTTP signal fallback error:', err));
     }
   }
 
@@ -883,6 +899,13 @@ export class WebRTCManager {
                 ? raw.offsetPercent
                 : computeReactionHorizontalOffset(String(raw.id))
           });
+        }
+        break;
+      }
+
+      case 'teacher-pass-required': {
+        if (this.onTeacherPassRequiredCallback) {
+          this.onTeacherPassRequiredCallback(payload.teacherId || null);
         }
         break;
       }
@@ -1732,8 +1755,19 @@ export class WebRTCManager {
     fetch(`/api/rooms/${encodeURIComponent(this.roomId)}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: authoritativeMessage })
-    }).catch(() => {});
+      body: JSON.stringify({
+        message: authoritativeMessage,
+        userId: this.currentUser.id,
+        ...(this.currentUser.email ? { userEmail: this.currentUser.email } : {})
+      })
+    })
+      .then(async (res) => {
+        if (res.status === 402 && this.onTeacherPassRequiredCallback) {
+          const data = await res.json().catch(() => ({}));
+          this.onTeacherPassRequiredCallback(data?.teacherId || null);
+        }
+      })
+      .catch(() => {});
   }
 
   private ensureAudioContext(): AudioContext | null {

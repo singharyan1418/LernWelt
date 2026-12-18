@@ -1141,14 +1141,14 @@ const EN_TRANSLATIONS = {
   'teachers.passActiveBadge': 'Unlocked · ₹999/mo',
   'teachers.passActiveDesc': 'Valid until {expiryDate} ({days}d left)',
   'teachers.passColumnHint': 'Each teacher requires ₹999/mo (valid 1 month from payment).',
-  'teachers.passMonthPassLabel': '₹999 / Month (Single Teacher)',
-  'teachers.payModalTitle': 'Unlock Teacher for 1 Month',
-  'teachers.payModalSubtitle': 'Pay ₹999 to unlock 1-on-1 access for a single personal teacher for 1 month starting today.',
-  'teachers.payModalContext': 'Pay ₹999 to unlock 1-on-1 access with {name} for 1 month starting today.',
+  'teachers.passMonthPassLabel': '₹999 / Month · Chat & 1-on-1 Room',
+  'teachers.payModalTitle': 'Unlock Teacher Chat for 1 Month',
+  'teachers.payModalSubtitle': 'Pay ₹999 to unlock 1-on-1 chat & classroom access for a single personal teacher for 1 month starting today.',
+  'teachers.payModalContext': 'Pay ₹999 to unlock 1-on-1 chat & classroom access with {name} for 1 month starting today.',
   'teachers.payModalPriceLabel': 'Single-Teacher Monthly Pass ({name})',
   'teachers.payModalPriceValue': '₹999',
   'teachers.payModalDuration': 'Valid for 1 month starting {startDate} (until {endDate})',
-  'teachers.payModalIncludes1': 'Unlimited 1-on-1 video & voice classrooms with {name}',
+  'teachers.payModalIncludes1': 'Unlimited 1-on-1 chat, video & voice classrooms with {name}',
   'teachers.payModalIncludes2': 'Schedule & join booked 1-on-1 lessons with this teacher',
   'teachers.payModalIncludes3': 'Valid for 1 full month for this teacher (other teachers unlock separately)',
   'teachers.payMethodLabel': 'Scan & Pay via QR Code',
@@ -1159,8 +1159,8 @@ const EN_TRANSLATIONS = {
   'teachers.payQrRefPlaceholder': 'e.g. 432198765432',
   'teachers.paySubmitBtn': 'Pay ₹999 & Unlock {name}',
   'teachers.payProcessing': 'Confirming ₹999 Payment...',
-  'teachers.payUnlockedToast': 'Unlocked {name} for 1 month (valid until {date})!',
-  'teachers.payRequiredToast': 'This teacher is locked. Pay ₹999 to unlock {name} for 1 month.',
+  'teachers.payUnlockedToast': 'Unlocked {name} chat for 1 month (valid until {date})!',
+  'teachers.payRequiredToast': 'Chat locked. Pay ₹999 to unlock {name} for 1 month.',
 } as const;
 
 export type UiTranslationKey = keyof typeof EN_TRANSLATIONS;
@@ -2041,14 +2041,14 @@ const DE_TRANSLATIONS: Record<UiTranslationKey, string> = {
   'teachers.passActiveBadge': 'Freigeschaltet · ₹999/Monat',
   'teachers.passActiveDesc': 'Gültig bis {expiryDate} (noch {days} T.)',
   'teachers.passColumnHint': 'Jede Lehrkraft erfordert ₹999/Monat (1 Monat ab Zahlung).',
-  'teachers.passMonthPassLabel': '₹999 / Monat (einzelne Lehrkraft)',
-  'teachers.payModalTitle': 'Lehrkraft für 1 Monat freischalten',
-  'teachers.payModalSubtitle': 'Zahle ₹999, um den 1:1-Zugang für eine einzelne Lehrkraft ab heute für 1 Monat freizuschalten.',
-  'teachers.payModalContext': 'Zahle ₹999, um den 1:1-Zugang zu {name} ab heute für 1 Monat freizuschalten.',
+  'teachers.passMonthPassLabel': '₹999 / Monat · Chat & 1:1-Raum',
+  'teachers.payModalTitle': 'Lehrkraft-Chat für 1 Monat freischalten',
+  'teachers.payModalSubtitle': 'Zahle ₹999, um den 1:1-Chat- & Klassenraum-Zugang für eine einzelne Lehrkraft ab heute für 1 Monat freizuschalten.',
+  'teachers.payModalContext': 'Zahle ₹999, um den 1:1-Chat- & Klassenraum-Zugang zu {name} ab heute für 1 Monat freizuschalten.',
   'teachers.payModalPriceLabel': 'Einzel-Monatspass ({name})',
   'teachers.payModalPriceValue': '₹999',
   'teachers.payModalDuration': 'Gültig für 1 Monat ab {startDate} (bis {endDate})',
-  'teachers.payModalIncludes1': 'Unbegrenzte 1:1-Video- & Sprach-Klassenräume mit {name}',
+  'teachers.payModalIncludes1': 'Unbegrenzter 1:1-Chat, Video- & Sprach-Klassenraum mit {name}',
   'teachers.payModalIncludes2': '1:1-Unterrichtsstunden mit dieser Lehrkraft buchen und beitreten',
   'teachers.payModalIncludes3': '1 voller Monat gültig für diese Lehrkraft (weitere Lehrkräfte separat freischaltbar)',
   'teachers.payMethodLabel': 'Per QR-Code scannen & zahlen',
@@ -2059,8 +2059,8 @@ const DE_TRANSLATIONS: Record<UiTranslationKey, string> = {
   'teachers.payQrRefPlaceholder': 'z. B. 432198765432',
   'teachers.paySubmitBtn': '₹999 zahlen & {name} freischalten',
   'teachers.payProcessing': '₹999-Zahlung wird bestätigt...',
-  'teachers.payUnlockedToast': '{name} für 1 Monat freigeschaltet (gültig bis {date})!',
-  'teachers.payRequiredToast': 'Diese Lehrkraft ist gesperrt. Zahle ₹999, um {name} für 1 Monat freizuschalten.',
+  'teachers.payUnlockedToast': 'Chat mit {name} für 1 Monat freigeschaltet (gültig bis {date})!',
+  'teachers.payRequiredToast': 'Chat gesperrt. Zahle ₹999, um {name} für 1 Monat freizuschalten.',
 };
 
 const ES_TRANSLATIONS: Partial<Record<UiTranslationKey, string>> = {
@@ -2546,6 +2546,9 @@ export function localizeTeacherAccessLabel(label: string, nativeLanguage?: strin
   }
   if (cleaned === '₹999 / Month Pass') {
     return t('teachers.passMonthPassLabel', uiKey);
+  }
+  if (cleaned === '₹1 / Month Pass') {
+    return t('teachers.passMonthPassLabel', uiKey).replace(/₹999/g, '₹1');
   }
   return label;
 }

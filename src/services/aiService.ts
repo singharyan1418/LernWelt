@@ -543,7 +543,7 @@ export async function analyzeSentence(
   return localFallback;
 }
 
-export type AICoachModelId = 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+export type AICoachModelId = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
 
 /**
  * Chat with AI Language Tutor via server-side /api/ai/chat
@@ -557,9 +557,9 @@ export async function chatWithAICoach(
   model?: AICoachModelId,
   nativeLanguage: string = 'English'
 ): Promise<{ replyText: string; suggestions?: string[]; modeUsed?: string; modelUsed?: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25000);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000);
     const response = await fetch('/api/ai/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -574,30 +574,23 @@ export async function chatWithAICoach(
         model
       })
     });
-    clearTimeout(timer);
 
-    if (response.ok) {
-      const data = await response.json();
-      if (data?.replyText) {
-        return {
-          replyText: data.replyText,
-          suggestions: Array.isArray(data.suggestions) ? data.suggestions : undefined,
-          modeUsed: data.modeUsed,
-          modelUsed: data.modelUsed
-        };
-      }
+    const data = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(data?.error || `AI request failed (${response.status})`);
     }
-  } catch {
-    console.log('[LernWelt Client] Chat using coach fallback engine');
+    if (!data?.replyText) {
+      throw new Error('Empty response received from AI Coach.');
+    }
+    return {
+      replyText: data.replyText,
+      suggestions: Array.isArray(data.suggestions) ? data.suggestions : undefined,
+      modeUsed: data.modeUsed,
+      modelUsed: data.modelUsed
+    };
+  } finally {
+    clearTimeout(timer);
   }
-
-  const { generateAccurateAiCoachReply } = await import('./aiCoachEngine');
-  return generateAccurateAiCoachReply({
-    messages,
-    targetLanguage,
-    userLevel,
-    currentTopic
-  });
 }
 
 /**
@@ -624,9 +617,11 @@ export async function chatWithAICoachStream(params: {
     onChunk
   } = params;
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 28000);
+  let explicitStreamError: string | null = null;
+
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 25000);
     const response = await fetch('/api/ai/chat/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -641,9 +636,18 @@ export async function chatWithAICoachStream(params: {
         model
       })
     });
-    clearTimeout(timer);
 
-    if (response.ok && response.body) {
+    if (!response.ok) {
+      const errData = await response.json().catch(() => null);
+      const errMessage =
+        typeof errData?.error === 'string' && errData.error
+          ? errData.error
+          : `AI request failed (${response.status})`;
+      explicitStreamError = errMessage;
+      throw new Error(errMessage);
+    }
+
+    if (response.body) {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -667,6 +671,10 @@ export async function chatWithAICoachStream(params: {
           if (!jsonStr) continue;
           try {
             const parsed = JSON.parse(jsonStr);
+            if (typeof parsed.error === 'string' && parsed.error) {
+              explicitStreamError = parsed.error;
+              throw new Error(parsed.error);
+            }
             if (typeof parsed.chunk === 'string' && parsed.chunk.length > 0) {
               accumulated += parsed.chunk;
               onChunk?.(accumulated);
@@ -678,7 +686,11 @@ export async function chatWithAICoachStream(params: {
                 modelUsed: parsed.modelUsed
               };
             }
-          } catch {}
+          } catch (parseErr: any) {
+            if (explicitStreamError) {
+              throw parseErr;
+            }
+          }
         }
       }
 
@@ -689,8 +701,13 @@ export async function chatWithAICoachStream(params: {
         };
       }
     }
-  } catch {
-    console.log('[LernWelt Client] Streaming chat falling back to standard endpoint');
+  } catch (err: any) {
+    if (explicitStreamError) {
+      throw new Error(explicitStreamError);
+    }
+    console.log('[LernWelt Client] Streaming chat falling back to standard endpoint:', err?.message || err);
+  } finally {
+    clearTimeout(timer);
   }
 
   return chatWithAICoach(

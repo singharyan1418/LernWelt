@@ -62,7 +62,10 @@ export function buildUserProfileFromVerifiedAccount(
     bio: verified.bio !== undefined ? verified.bio : INITIAL_USER_PROFILE.bio,
     country: verified.country || options?.fallbackCountry?.trim() || INITIAL_USER_PROFILE.country,
     timezone: verified.timezone || browserTz || INITIAL_USER_PROFILE.timezone,
-    avatarUrl: options?.fallbackPhotoUrl || createInitialsAvatarDataUri(verified.name, '#4f46e5'),
+    avatarUrl:
+      verified.avatarUrl ||
+      options?.fallbackPhotoUrl ||
+      createInitialsAvatarDataUri(verified.name, '#4f46e5'),
     isVerified: true,
     verifiedId: verified.verifiedId,
     verifiedAt: verified.verifiedAt,

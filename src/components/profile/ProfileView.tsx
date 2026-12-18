@@ -24,13 +24,14 @@ import {
   BarChart3,
   ChevronDown,
   ChevronUp,
-  Copy,
   UserPlus,
   Users,
-  KeyRound
+  KeyRound,
+  Camera
 } from 'lucide-react';
 import { CEFRLevel, LanguageInfo, LinkedLearnerIdSummary, StreakRewardId, UserProfile, UserStreak } from '../../types';
 import { SUPPORTED_LANGUAGES } from '../../data/mockData';
+import { SUPPORTED_COUNTRY_OPTIONS } from '../../services/countryMonumentLogic';
 import { StreakProgressIcon } from '../streak/StreakProgressIcon';
 import { WeeklyPracticeChart } from './WeeklyPracticeChart';
 import { StreakRewardsSection } from './StreakRewardsSection';
@@ -65,6 +66,8 @@ import {
   signInToGmail
 } from '../../services/gmailService';
 import { OfficialGoogleSignInButton } from '../common/OfficialGoogleSignInButton';
+import { createInitialsAvatarDataUri } from '../../data/teacherData';
+import { ProfilePhotoModal } from './ProfilePhotoModal';
 
 interface ProfileViewProps {
   userProfile: UserProfile;
@@ -122,6 +125,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     onChangeAudioNotifications?.(nextEnabled);
   };
   const [isEditing, setIsEditing] = useState(false);
+  const [isPhotoModalOpen, setIsPhotoModalOpen] = useState(false);
   const [showWeeklyChart, setShowWeeklyChart] = useState(false);
   const [name, setName] = useState(userProfile.name);
   const [emailInput, setEmailInput] = useState(userProfile.email);
@@ -139,7 +143,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const [profileError, setProfileError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
-  const [copiedVerifiedId, setCopiedVerifiedId] = useState(false);
 
   // Multi-ID management on the same email address
   const [linkedIds, setLinkedIds] = useState<LinkedLearnerIdSummary[]>([]);
@@ -360,6 +363,46 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     } catch {}
   };
 
+  const handleAvatarSelected = async (dataUrl: string) => {
+    setProfileError(null);
+    const updatedFields: Partial<UserProfile> = { avatarUrl: dataUrl };
+    syncProfileStorageBeforeReload(updatedFields);
+    onUpdateProfile(updatedFields);
+    setIsPhotoModalOpen(false);
+    setSavedSuccess('Profile photo updated.');
+    setTimeout(() => setSavedSuccess(null), 3500);
+
+    try {
+      const sanitizedTargets =
+        userProfile.targetLanguages.length > 0
+          ? userProfile.targetLanguages
+          : [{ language: 'German', level: 'B1' as CEFRLevel, goal: 'Conversational Fluency' }];
+      const res = await fetch('/api/auth/update-profile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          userId: userProfile.id,
+          email: userProfile.email,
+          name: userProfile.name,
+          nativeLanguage: normalizeNativeLanguage(userProfile.nativeLanguage),
+          bio: userProfile.bio,
+          country: userProfile.country,
+          timezone: userProfile.timezone,
+          avatarUrl: dataUrl,
+          targetLanguageCode: resolveTargetLangCode(sanitizedTargets[0]?.language),
+          level: sanitizedTargets[0]?.level || 'B1',
+          targetLanguages: sanitizedTargets
+        })
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setProfileError(data?.error || 'Photo saved locally, but could not sync to the server.');
+      }
+    } catch {
+      setProfileError('Photo saved locally, but could not sync to the server right now.');
+    }
+  };
+
   const persistProfileUpdates = async (closeEditor: boolean) => {
     setProfileError(null);
 
@@ -494,8 +537,25 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               src={userProfile.avatarUrl}
               alt={userProfile.name}
               referrerPolicy="no-referrer"
-              className="w-24 h-24 sm:w-28 sm:h-28 rounded-xl object-cover border border-slate-200 dark:border-[#1D263B]"
+              onClick={() => setIsPhotoModalOpen(true)}
+              onError={(e) => {
+                const fallback = createInitialsAvatarDataUri(userProfile.name, '#4f46e5');
+                if (e.currentTarget.src !== fallback) {
+                  e.currentTarget.src = fallback;
+                }
+              }}
+              className="w-24 h-24 sm:w-28 sm:h-28 rounded-xl object-cover border border-slate-200 dark:border-[#1D263B] cursor-pointer"
             />
+            <button
+              type="button"
+              onClick={() => setIsPhotoModalOpen(true)}
+              aria-label="Change profile photo"
+              title="Change profile photo"
+              data-testid="profile-avatar-camera-btn"
+              className="absolute -top-2 -right-2 w-8 h-8 rounded-full bg-[#5C6AE0] hover:bg-[#6A77E8] text-white border-2 border-white dark:border-[#0E1422] shadow-md flex items-center justify-center cursor-pointer transition-colors"
+            >
+              <Camera className="w-4 h-4" />
+            </button>
             <span className="absolute -bottom-2 -right-2 px-2 py-0.5 rounded-md bg-emerald-500 text-[10px] font-bold text-white dark:text-[#080B12] border-2 border-white dark:border-[#0E1422]">
               {t('common.online', uiLang)}
             </span>
@@ -506,25 +566,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <div>
                 <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2.5">
                   <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-[#F1F4FA]">{userProfile.name}</h1>
-                  {userProfile.verifiedId && (
-                    <button
-                      type="button"
-                      data-testid="profile-header-verified-id"
-                      onClick={() => {
-                        if (userProfile.verifiedId && typeof navigator !== 'undefined' && navigator.clipboard) {
-                          navigator.clipboard.writeText(userProfile.verifiedId).catch(() => {});
-                          setCopiedVerifiedId(true);
-                          setTimeout(() => setCopiedVerifiedId(false), 1800);
-                        }
-                      }}
-                      title={t('common.copy', uiLang)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-indigo-500/10 hover:bg-indigo-500/15 border border-indigo-500/30 text-[11px] font-mono font-semibold text-indigo-700 dark:text-[#8B97EE] transition-colors cursor-pointer"
-                    >
-                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                      <span>{t('profile.learnerIdBadge', uiLang, { id: userProfile.verifiedId })}</span>
-                      {copiedVerifiedId ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3 opacity-70" />}
-                    </button>
-                  )}
                   {rewardsEvaluation.featuredReward && (() => {
                     const feat = rewardsEvaluation.featuredReward;
                     const locFeat = localizeStreakReward(
@@ -594,6 +635,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <div className="mt-4 p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-lg flex items-center gap-2 text-emerald-700 dark:text-emerald-400 text-xs font-semibold">
             <Check className="w-4 h-4 shrink-0" />
             <span>{savedSuccess}</span>
+          </div>
+        )}
+        {!isEditing && profileError && (
+          <div
+            role="alert"
+            className="mt-4 p-3 bg-rose-500/10 border border-rose-500/30 rounded-lg flex items-center gap-2 text-rose-700 dark:text-rose-200 text-xs font-semibold"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
+            <span>{profileError}</span>
           </div>
         )}
       </div>
@@ -710,11 +760,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <input
                   id="profile-country"
                   type="text"
+                  list="profile-country-options"
                   value={country}
                   onChange={(e) => setCountry(e.target.value)}
                   placeholder={t('profile.countryPlaceholder', uiLang)}
                   className="w-full bg-slate-50 dark:bg-[#090E18] border border-slate-300 dark:border-[#1D263B] rounded-lg p-2.5 text-xs text-slate-900 dark:text-[#F1F4FA] focus:outline-none focus:border-[#5C6AE0] transition-colors"
                 />
+                <datalist id="profile-country-options">
+                  {SUPPORTED_COUNTRY_OPTIONS.map((countryName) => (
+                    <option key={countryName} value={countryName} />
+                  ))}
+                </datalist>
               </div>
             </div>
 
@@ -1833,6 +1889,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           ))}
         </div>
       </div>
+
+      <ProfilePhotoModal
+        isOpen={isPhotoModalOpen}
+        currentAvatarUrl={userProfile.avatarUrl}
+        userName={userProfile.name}
+        onClose={() => setIsPhotoModalOpen(false)}
+        onPhotoSelected={handleAvatarSelected}
+      />
     </div>
   );
 };

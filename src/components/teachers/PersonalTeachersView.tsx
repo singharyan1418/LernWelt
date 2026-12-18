@@ -38,7 +38,8 @@ import {
 } from '../../services/personalTeacherService';
 import {
   formatTeacherPassDate,
-  getTeacherAccessStatusForTeacher
+  getTeacherAccessStatusForTeacher,
+  getTeacherMonthlyPriceInr
 } from '../../services/teacherAccessService';
 import {
   localizeAvailability,
@@ -464,7 +465,7 @@ export const PersonalTeachersColumn: React.FC<PersonalTeachersColumnProps> = ({
                 {teacherStatus.hasActiveAccess && teacherStatus.expiresAt ? (
                   <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-semibold whitespace-nowrap shrink-0">
                     <CalendarCheck className="w-3 h-3 shrink-0" />
-                    <span>{t('teachers.passActiveBadge', uiLang)}</span>
+                    <span>{t('teachers.passActiveBadge', uiLang).replace(/₹999/g, `₹${teacherStatus.amountInr}`)}</span>
                   </span>
                 ) : (
                   <button
@@ -473,7 +474,12 @@ export const PersonalTeachersColumn: React.FC<PersonalTeachersColumnProps> = ({
                     className="inline-flex items-center gap-1 text-indigo-700 dark:text-[#A5B4FC] hover:underline font-semibold whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Lock className="w-3 h-3 shrink-0" />
-                    <span>{teacherStatus.isExpired ? t('teachers.passRenewBtn', uiLang) : t('teachers.passUnlockBtn', uiLang)}</span>
+                    <span>
+                      {(teacherStatus.isExpired ? t('teachers.passRenewBtn', uiLang) : t('teachers.passUnlockBtn', uiLang)).replace(
+                        /₹999/g,
+                        `₹${teacherStatus.amountInr}`
+                      )}
+                    </span>
                   </button>
                 )}
               </div>
@@ -823,7 +829,7 @@ export const PersonalTeachersView: React.FC<PersonalTeachersViewProps> = ({
                             nextAvailableSlots: [bk.slotLabel],
                             bio: bk.learningGoal,
                             lessonFocus: bk.learningGoal,
-                            accessLabel: '₹999 / Month Pass'
+                            accessLabel: `₹${getTeacherMonthlyPriceInr(bk.teacherId)} / Month Pass`
                           });
                         }
                       }}
@@ -999,7 +1005,7 @@ export const PersonalTeachersView: React.FC<PersonalTeachersViewProps> = ({
                   </div>
                 </div>
 
-                {/* Per-Teacher ₹999 Monthly Unlock Status & Actions */}
+                {/* Per-Teacher Monthly Unlock Status & Actions */}
                 <div className="space-y-3 pt-1">
                   {teacherStatus.hasActiveAccess && teacherStatus.expiresAt ? (
                     <div
@@ -1008,7 +1014,7 @@ export const PersonalTeachersView: React.FC<PersonalTeachersViewProps> = ({
                     >
                       <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-300">
                         <CalendarCheck className="w-3.5 h-3.5 shrink-0" />
-                        <span>{t('teachers.passActiveBadge', uiLang)}</span>
+                        <span>{t('teachers.passActiveBadge', uiLang).replace(/₹999/g, `₹${teacherStatus.amountInr}`)}</span>
                       </span>
                       <span className="text-[11px] text-emerald-700 dark:text-emerald-200/90 tabular-nums">
                         {t('teachers.passActiveDesc', uiLang, {
@@ -1028,8 +1034,8 @@ export const PersonalTeachersView: React.FC<PersonalTeachersViewProps> = ({
                           {teacherStatus.isExpired && teacherStatus.expiresAt
                             ? t('teachers.passExpiredDesc', uiLang, {
                                 date: formatTeacherPassDate(teacherStatus.expiresAt, uiLang)
-                              })
-                            : t('teachers.passMonthPassLabel', uiLang)}
+                              }).replace(/₹999/g, `₹${teacherStatus.amountInr}`)
+                            : t('teachers.passMonthPassLabel', uiLang).replace(/₹999/g, `₹${teacherStatus.amountInr}`)}
                         </span>
                       </span>
                       <button
@@ -1038,7 +1044,10 @@ export const PersonalTeachersView: React.FC<PersonalTeachersViewProps> = ({
                         onClick={() => onRequireTeacherPayment({ type: 'unlock-only', teacher })}
                         className="px-2.5 py-1 rounded-md bg-[#6485F5] hover:bg-[#7593F7] text-white font-semibold text-[11px] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                       >
-                        {teacherStatus.isExpired ? t('teachers.passRenewBtn', uiLang) : t('teachers.passUnlockBtn', uiLang)}
+                        {(teacherStatus.isExpired ? t('teachers.passRenewBtn', uiLang) : t('teachers.passUnlockBtn', uiLang)).replace(
+                          /₹999/g,
+                          `₹${teacherStatus.amountInr}`
+                        )}
                       </button>
                     </div>
                   )}

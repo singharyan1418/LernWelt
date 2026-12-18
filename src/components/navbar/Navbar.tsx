@@ -213,11 +213,11 @@ export const DesktopSidebar: React.FC<NavbarProps> = ({
           className="flex items-center gap-2.5 text-left group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6485F5] rounded-lg py-1 cursor-pointer whitespace-nowrap"
           aria-label={t('nav.goHome', uiLang)}
         >
-          <div className="w-8 h-8 rounded-lg bg-[#161D27] border border-[#293342] flex items-center justify-center shrink-0 overflow-hidden transition-transform group-hover:scale-[1.03]">
+          <div className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 overflow-hidden transition-transform group-hover:scale-[1.04]">
             <img
               src={BRAND_IMAGES.logo}
               alt="LernWelt logo"
-              className="w-full h-full object-cover scale-[1.52]"
+              className="w-full h-full object-contain"
             />
           </div>
           <div className="min-w-0">
@@ -424,11 +424,11 @@ export const Navbar: React.FC<NavbarProps> = ({
               className="flex lg:hidden items-center gap-2 text-left group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6485F5] rounded-lg py-1 cursor-pointer shrink-0 whitespace-nowrap"
               aria-label={t('nav.goHome', uiLang)}
             >
-              <div className="w-8 h-8 rounded-lg bg-[#161D27] border border-[#293342] flex items-center justify-center shrink-0 overflow-hidden">
+              <div className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 overflow-hidden">
                 <img
                   src={BRAND_IMAGES.logo}
                   alt="LernWelt logo"
-                  className="w-full h-full object-cover scale-[1.52]"
+                  className="w-full h-full object-contain"
                 />
               </div>
               <span className="font-bold text-base tracking-tight text-slate-900 dark:text-[#F0F2F5] whitespace-nowrap">

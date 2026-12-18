@@ -58,6 +58,7 @@ import {
 import {
   extractTeacherIdFromRoomId,
   formatTeacherPassDate,
+  getTeacherMonthlyPriceInr,
   hasActiveAccessForTeacher,
   isTeacherClassroomRoomId,
   normalizeTeacherAccessPassList,
@@ -121,7 +122,10 @@ import {
   playIncomingMessageChime,
   readStoredAudioNotificationsEnabled
 } from './services/audioNotificationService';
-import { Sparkles } from 'lucide-react';
+import {
+  Sparkles,
+  Lock
+} from 'lucide-react';
 
 const VERIFIED_SESSION_STORAGE_KEY = 'lernwelt_verified_session_v2';
 const SELECTED_LANG_STORAGE_KEY = 'lernwelt_selected_language_code';
@@ -732,6 +736,7 @@ export default function App() {
             bio: srv.bio !== undefined ? srv.bio : prev.bio,
             country: srv.country || prev.country,
             timezone: srv.timezone || prev.timezone,
+            avatarUrl: srv.avatarUrl || prev.avatarUrl,
             targetLanguages: mergedTargets,
             ...(useServerStats && srvStats
               ? {
@@ -911,14 +916,8 @@ export default function App() {
       .then((data) => {
         if (data && Array.isArray(data.passes)) {
           const serverPasses = normalizeTeacherAccessPassList(data.passes);
-          let merged = cached;
-          for (const pass of serverPasses) {
-            merged = saveStoredTeacherAccessPass(pass);
-          }
-          if (serverPasses.length === 0 && cached.length > 0) {
-            saveStoredTeacherAccessPasses(userProfile.id, cached);
-          }
-          setTeacherAccessPasses(merged);
+          saveStoredTeacherAccessPasses(userProfile.id, serverPasses);
+          setTeacherAccessPasses(serverPasses);
         }
       })
       .catch(() => {});
@@ -1253,7 +1252,7 @@ export default function App() {
               nextAvailableSlots: [matchedBooking.slotLabel],
               bio: matchedBooking.learningGoal,
               lessonFocus: matchedBooking.learningGoal,
-              accessLabel: '₹999 / Month Pass'
+              accessLabel: `₹${getTeacherMonthlyPriceInr(matchedBooking.teacherId)} / Month Pass`
             }
           : undefined);
 
@@ -1451,10 +1450,11 @@ export default function App() {
           : undefined);
       setPendingTeacherAction({ ...action, teacher: targetTeacher });
       setIsTeacherPaymentModalOpen(true);
+      const requiredPrice = getTeacherMonthlyPriceInr(targetTeacher?.id);
       showToast(
         t('teachers.payRequiredToast', latestUserProfileRef.current.nativeLanguage, {
           name: targetTeacher?.name || 'this teacher'
-        })
+        }).replace(/₹999/g, `₹${requiredPrice}`)
       );
     },
     [resolveTeacherForRoomId]
@@ -1468,7 +1468,7 @@ export default function App() {
       const lang = SUPPORTED_LANGUAGES.find((l) => l.code === teacher.languageCode);
       if (lang) setSelectedLanguage(lang);
       setAutoStartMediaMode(undefined);
-      setInitialChatOpen(false);
+      setInitialChatOpen(true);
       setIsInsideRoom(true);
       setActiveTab('chat-room');
 
@@ -1540,7 +1540,7 @@ export default function App() {
                 nextAvailableSlots: [matchedBooking.slotLabel],
                 bio: matchedBooking.learningGoal,
                 lessonFocus: matchedBooking.learningGoal,
-                accessLabel: '₹999 / Month Pass'
+                accessLabel: `₹${getTeacherMonthlyPriceInr(matchedBooking.teacherId)} / Month Pass`
               }
             : undefined);
 
@@ -2230,26 +2230,106 @@ export default function App() {
         )}
 
         {/* Inside a Specific Language Chat Room or 1-on-1 Personal Teacher Classroom */}
-        {activeTab === 'chat-room' && isInsideRoom && (
-          <WebRTCRoom
-            currentRoom={currentRoom}
-            roomsList={roomsList}
-            userProfile={userProfile}
-            onSelectRoom={handleSelectRoom}
-            selectedLanguage={selectedLanguage}
-            onSaveToVocabDeck={handleSaveToVocabDeck}
-            onCorrectionReceived={handleAnalysisCorrection}
-            initialChatOpen={initialChatOpen}
-            autoStartMediaMode={autoStartMediaMode}
-            audioNotificationsEnabled={audioNotificationsEnabled}
-            onBackToRooms={() => {
-              setIsInsideRoom(false);
-              try {
-                window.history.replaceState({}, '', buildUrlWithParams({ tab: 'chat-room' }));
-              } catch {}
-            }}
-          />
-        )}
+        {activeTab === 'chat-room' && isInsideRoom && (() => {
+          const isTeacherRoom =
+            currentRoom.roomKind === 'teacher-classroom' ||
+            isTeacherClassroomRoomId(currentRoom.id);
+          const lockedTeacher = isTeacherRoom ? resolveTeacherForRoomId(currentRoom.id) : undefined;
+          const lockedTeacherId = isTeacherRoom
+            ? lockedTeacher?.id ||
+              extractTeacherIdFromRoomId(
+                currentRoom.id,
+                personalTeachers.map((pt) => pt.id)
+              )
+            : null;
+          const isTeacherRoomBlocked =
+            isTeacherRoom && !hasActiveAccessForTeacher(teacherAccessPasses, lockedTeacherId);
+
+          if (isTeacherRoomBlocked) {
+            const teacherName = lockedTeacher?.name || currentRoom.host?.name || 'this teacher';
+            return (
+              <div className="max-w-lg mx-auto px-4 py-16">
+                <div className="rounded-xl bg-white dark:bg-[#161D27] border border-slate-200 dark:border-[#293342] p-6 text-center space-y-4 shadow-sm">
+                  <div className="w-12 h-12 mx-auto rounded-xl bg-[#6485F5]/15 border border-[#6485F5]/30 flex items-center justify-center text-[#6485F5]">
+                    <Lock className="w-6 h-6" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <h2 className="text-lg font-bold text-slate-900 dark:text-[#F0F2F5]">
+                      {t('teachers.payModalTitle', userProfile.nativeLanguage)}
+                    </h2>
+                    <p className="text-xs text-slate-600 dark:text-[#9BA6B2] leading-relaxed">
+                      {t('teachers.payModalContext', userProfile.nativeLanguage, { name: teacherName })}
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-center gap-2.5 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsInsideRoom(false);
+                        setActiveTab('teachers');
+                        try {
+                          window.history.replaceState({}, '', buildUrlWithParams({ tab: 'teachers' }));
+                        } catch {}
+                      }}
+                      className="px-4 py-2 rounded-lg bg-slate-100 dark:bg-[#1B2430] hover:bg-slate-200 dark:hover:bg-[#232F3F] border border-slate-300 dark:border-[#293342] text-xs font-medium text-slate-800 dark:text-[#F0F2F5] transition-colors cursor-pointer"
+                    >
+                      {t('common.cancel', userProfile.nativeLanguage)}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        requestTeacherPayment({
+                          type: 'enter-room',
+                          roomId: currentRoom.id,
+                          teacher: lockedTeacher
+                        })
+                      }
+                      className="px-4 py-2 rounded-lg bg-[#6485F5] hover:bg-[#7593F7] text-white font-semibold text-xs border border-[#6485F5]/40 transition-colors cursor-pointer"
+                    >
+                      {t('teachers.passUnlockBtn', userProfile.nativeLanguage).replace(
+                        /₹999/g,
+                        `₹${getTeacherMonthlyPriceInr(lockedTeacherId)}`
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          }
+
+          return (
+            <WebRTCRoom
+              currentRoom={currentRoom}
+              roomsList={roomsList}
+              userProfile={userProfile}
+              onSelectRoom={handleSelectRoom}
+              selectedLanguage={selectedLanguage}
+              onSaveToVocabDeck={handleSaveToVocabDeck}
+              onCorrectionReceived={handleAnalysisCorrection}
+              initialChatOpen={initialChatOpen}
+              autoStartMediaMode={autoStartMediaMode}
+              audioNotificationsEnabled={audioNotificationsEnabled}
+              onTeacherPassRequired={(teacherId) => {
+                const matched =
+                  (teacherId && personalTeachers.find((pt) => pt.id === teacherId)) ||
+                  resolveTeacherForRoomId(currentRoom.id);
+                setIsInsideRoom(false);
+                setActiveTab('teachers');
+                requestTeacherPayment({
+                  type: 'enter-room',
+                  roomId: currentRoom.id,
+                  teacher: matched
+                });
+              }}
+              onBackToRooms={() => {
+                setIsInsideRoom(false);
+                try {
+                  window.history.replaceState({}, '', buildUrlWithParams({ tab: 'chat-room' }));
+                } catch {}
+              }}
+            />
+          );
+        })()}
 
         {(activeTab === 'language-lab' || activeTab === 'ai-drills' || activeTab === 'grammar-lab') && (
           <LanguageLab
@@ -2348,6 +2428,26 @@ export default function App() {
             onCheckInStreak={handleCheckInToday}
             onLogout={handleLogout}
             onEnterRoom={() => {
+              if (
+                currentRoom.roomKind === 'teacher-classroom' ||
+                isTeacherClassroomRoomId(currentRoom.id)
+              ) {
+                const targetTeacher = resolveTeacherForRoomId(currentRoom.id);
+                const targetTeacherId =
+                  targetTeacher?.id ||
+                  extractTeacherIdFromRoomId(
+                    currentRoom.id,
+                    personalTeachers.map((pt) => pt.id)
+                  );
+                if (!hasActiveAccessForTeacher(teacherAccessPasses, targetTeacherId)) {
+                  requestTeacherPayment({
+                    type: 'enter-room',
+                    roomId: currentRoom.id,
+                    teacher: targetTeacher
+                  });
+                  return;
+                }
+              }
               setInitialChatOpen(false);
               setActiveTab('chat-room');
               setIsInsideRoom(true);

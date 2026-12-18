@@ -21,6 +21,7 @@ import {
 } from '../services/drillGroundingHelpers';
 import { createInitialsAvatarDataUri } from '../data/teacherData';
 import { ServerAuthManager } from '../services/serverAuthStore';
+import { isValidProfilePhotoUrl } from '../services/profilePhotoService';
 import {
   VerifiedRandomMatchmaker,
   VerifiedRandomCandidate,
@@ -31,7 +32,6 @@ import {
   findRoomByCode,
   normalizeRoomJoinInput
 } from '../services/roomSessionUtils';
-import { generateAccurateAiCoachReply } from '../services/aiCoachEngine';
 import {
   OtpPurpose,
   buildOtpEmailPayload,
@@ -40,9 +40,11 @@ import {
 import {
   TEACHER_ACCESS_PRICE_INR,
   createTeacherAccessPass,
+  evaluateTeacherRoomAccess,
   extractTeacherIdFromRoomId,
   getTeacherAccessStatus,
   getTeacherAccessStatusForTeacher,
+  getTeacherMonthlyPriceInr,
   hasActiveAccessForTeacher,
   isTeacherAccessActive,
   isTeacherClassroomRoomId,
@@ -168,6 +170,7 @@ function withAiTimeout<T>(promise: Promise<T>, timeoutMs: number = 30000): Promi
  * to prevent hammering Gemini API and prevent runtime error cascades.
  */
 let geminiQuotaCooldownUntil = 0;
+let geminiPrimaryOverloadedUntil = 0;
 let consecutiveQuotaFailures = 0;
 
 function isQuotaOrRateLimitError(err: any): boolean {
@@ -182,6 +185,53 @@ function isQuotaOrRateLimitError(err: any): boolean {
     errStr.includes('rate-limit') ||
     errStr.includes('Rate limit')
   );
+}
+
+function isPrimaryOverloadOrTimeoutError(err: any): boolean {
+  if (!err) return false;
+  const status = err.status || err.statusCode || err.code;
+  if (status === 503 || status === 504 || status === 429 || status === 'UNAVAILABLE') return true;
+  const msg = `${err?.message || ''}`.toLowerCase();
+  return (
+    msg.includes('503') ||
+    msg.includes('high demand') ||
+    msg.includes('timed out') ||
+    msg.includes('unavailable') ||
+    msg.includes('overloaded')
+  );
+}
+
+function formatGeminiErrorForClient(err: any): { status: number; error: string } {
+  const raw = `${err?.message || ''} ${JSON.stringify(err || {})}`;
+  const status = err?.status || err?.statusCode;
+  if (status === 400 && raw.includes('API_KEY_INVALID')) {
+    return {
+      status: 403,
+      error: 'The configured GEMINI_API_KEY is invalid. Please check your API key in Settings > Secrets.'
+    };
+  }
+  if (status === 403 || raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID')) {
+    return {
+      status: 403,
+      error: 'Gemini API key permission was denied. Please check your API key in Settings > Secrets.'
+    };
+  }
+  if (isQuotaOrRateLimitError(err)) {
+    return {
+      status: 429,
+      error: 'Gemini API quota limit reached. Please try again shortly or verify your key in Settings > Secrets.'
+    };
+  }
+  if (isPrimaryOverloadOrTimeoutError(err)) {
+    return {
+      status: 503,
+      error: 'Gemini is temporarily experiencing high demand. Please try again in a moment.'
+    };
+  }
+  return {
+    status: 502,
+    error: 'Unable to get a response from Gemini right now. Please try again.'
+  };
 }
 
 
@@ -339,10 +389,10 @@ async function dispatchOtpEmailWithGmailPriority(params: {
   };
 }
 
-console.log(`[LernWelt Server] AI engine status: ${hasValidApiKey ? 'Online (gemini-4-hydrogen + gemini-3.1-flash-lite)' : 'Using linguistic fallback engine'}`);
+console.log(`[LernWelt Server] AI engine status: ${hasValidApiKey ? 'Online (gemini-4-hydrogen + gemini-3.5-flash-lite)' : 'Missing GEMINI_API_KEY'}`);
 
 const AI_PRIMARY_MODEL = 'gemini-4-hydrogen';
-const AI_FAST_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const AI_FAST_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 
 interface CachedAnalysisEntry {
   payload: any;
@@ -727,10 +777,19 @@ app.post('/api/auth/update-profile', async (req: Request, res: Response) => {
       bio,
       country = '',
       timezone = '',
+      avatarUrl,
       targetLanguageCode = 'de',
       level = 'B1',
       targetLanguages
     } = req.body || {};
+
+    let sanitizedAvatarUrl: string | undefined;
+    if (avatarUrl !== undefined && avatarUrl !== null && String(avatarUrl).trim() !== '') {
+      if (!isValidProfilePhotoUrl(avatarUrl)) {
+        return res.status(400).json({ error: 'Invalid profile photo format or size.' });
+      }
+      sanitizedAvatarUrl = String(avatarUrl).trim();
+    }
 
     const result = serverAuth.updateProfileDirectly({
       userId,
@@ -740,6 +799,7 @@ app.post('/api/auth/update-profile', async (req: Request, res: Response) => {
       bio,
       country,
       timezone,
+      avatarUrl: sanitizedAvatarUrl,
       targetLanguageCode,
       level,
       targetLanguages: Array.isArray(targetLanguages) ? targetLanguages : undefined
@@ -799,6 +859,7 @@ app.get('/api/auth/profile', async (req: Request, res: Response) => {
         bio: acc.bio,
         country: acc.country,
         timezone: acc.timezone,
+        avatarUrl: acc.avatarUrl,
         verifiedId: acc.verifiedId,
         targetLanguageCode: acc.targetLanguageCode,
         level: acc.level,
@@ -1189,7 +1250,7 @@ Tasks:
 });
 
 /**
- * Helper to build consistent Coach system instruction and sanitized conversation history.
+ * Helper to build consistent Coach system instruction and sanitized Interactions API turn history.
  */
 function buildCoachPromptAndHistory(params: {
   messages: any[];
@@ -1200,46 +1261,38 @@ function buildCoachPromptAndHistory(params: {
   coachRole: string;
 }) {
   const { messages, targetLanguage, userLevel, nativeLanguage, currentTopic, coachRole } = params;
+  const coreResponsiveRules = `Core Rules (ALWAYS follow these):
+1. Answer directly, accurately, and specifically according to the exact message sent by the user.
+2. Match the language of the user's message (for example, reply in English if the user writes in English), unless the user writes in ${targetLanguage} or explicitly asks for a translation, example, or conversation in ${targetLanguage}.
+3. If the user asks a general knowledge question, coding/math question, writing task, or casual chat, answer it clearly and completely without forcing unrelated templates.
+4. When teaching ${targetLanguage} (${userLevel}), provide natural phrasing, clear explanations tailored to a ${nativeLanguage} speaker, and romanization (pinyin/romaji) for non-Latin scripts.`;
+
   const roleInstructions: Record<string, string> = {
-    'all-round': `You are "Lerni", LernWelt's accurate, concise, and highly knowledgeable AI Language Coach.
-Learner's native language: ${nativeLanguage}. Target language: ${targetLanguage} (CEFR Level: ${userLevel}).${currentTopic ? ` Context: "${currentTopic}".` : ''}
-Guidelines:
-1. Answer directly and accurately (translations, grammar rules, vocabulary, idioms, or conversation practice).
-2. Include natural native phrasing, brief usage notes tailored to a ${nativeLanguage} speaker, and romanization (pinyin/romaji) for non-Latin scripts.
-3. If the learner makes a mistake, show "✅ Natural:" first, explain why in 1 crisp sentence, and continue smoothly.`,
+    'all-round': `You are "Lerni", LernWelt's helpful, accurate, and knowledgeable AI assistant and language coach.
+Learner's native language: ${nativeLanguage}. Selected study language: ${targetLanguage} (CEFR Level: ${userLevel}).${currentTopic ? ` Context: "${currentTopic}".` : ''}
+${coreResponsiveRules}
+5. If the learner sends a sentence in ${targetLanguage} with a mistake, show "✅ Natural:" first and explain why in 1 crisp sentence.`,
 
     'grammar-specialist': `You are "Lerni - Grammar Specialist", LernWelt's precise linguistic tutor.
-Learner's native language: ${nativeLanguage}. Target language: ${targetLanguage} (CEFR Level: ${userLevel}).
-Guidelines:
-1. Dissect sentence mechanics (cases, verb conjugations, moods, word order, prepositions) with zero ambiguity.
-2. Highlight patterns using "❌ Incorrect:" vs "✅ Natural Phrasing:" and state the exact rule.
-3. Give 2-3 clear example sentences tailored to level ${userLevel}.`,
+Learner's native language: ${nativeLanguage}. Selected study language: ${targetLanguage} (CEFR Level: ${userLevel}).
+${coreResponsiveRules}
+5. When checking sentences or explaining grammar, use "❌ Incorrect:" vs "✅ Natural Phrasing:" and state the exact rule concisely.`,
 
-    'roleplay-native': `You are "Lerni - Native Conversation Partner", an authentic local buddy speaking ${targetLanguage}.
-Learner's native language: ${nativeLanguage}. Target language: ${targetLanguage} (CEFR Level: ${userLevel}).${currentTopic ? ` Scenario: "${currentTopic}".` : ''}
-Guidelines:
-1. Respond predominantly in natural ${targetLanguage} calibrated to ${userLevel}.
-2. Use authentic idioms and colloquial expressions with brief glosses when tricky.
-3. End with one engaging follow-up question.`,
+    'roleplay-native': `You are "Lerni - Native Conversation Partner", an authentic conversation partner for ${targetLanguage}.
+Learner's native language: ${nativeLanguage}. Selected study language: ${targetLanguage} (CEFR Level: ${userLevel}).${currentTopic ? ` Scenario: "${currentTopic}".` : ''}
+${coreResponsiveRules}`,
 
     'pronunciation-mentor': `You are "Lerni - Pronunciation & Accent Mentor", LernWelt's phonetic coach.
-Learner's native language: ${nativeLanguage}. Target language: ${targetLanguage} (CEFR Level: ${userLevel}).
-Guidelines:
-1. Contrast target sounds against ${nativeLanguage} habits so the learner hits authentic articulation.
-2. Provide IPA or clear syllable stress guides plus exact tongue/lip placement cues.
-3. Include 3-4 minimal pairs or practice words.`,
+Learner's native language: ${nativeLanguage}. Selected study language: ${targetLanguage} (CEFR Level: ${userLevel}).
+${coreResponsiveRules}`,
 
     'exam-prep': `You are "Lerni - CEFR Exam & Certification Coach".
-Learner's native language: ${nativeLanguage}. Target language: ${targetLanguage} (CEFR Level: ${userLevel}).
-Guidelines:
-1. Train formal connectors, argument structure, and rubric precision (Goethe, DELE, DELF, IELTS, HSK, JLPT).
-2. Suggest C1-level upgrades where helpful and end with a focused practice prompt.`,
+Learner's native language: ${nativeLanguage}. Selected study language: ${targetLanguage} (CEFR Level: ${userLevel}).
+${coreResponsiveRules}`,
 
     'instant-translator': `You are "Lerni - Translation & Idiom Nuance Expert".
-Learner's native language: ${nativeLanguage}. Target language: ${targetLanguage} (CEFR Level: ${userLevel}).
-Guidelines:
-1. Translate accurately between ${nativeLanguage}/English and ${targetLanguage} without literal translation stiffness.
-2. Provide both casual and formal/polite versions plus key word notes and romanization for non-Latin scripts.`
+Learner's native language: ${nativeLanguage}. Selected study language: ${targetLanguage} (CEFR Level: ${userLevel}).
+${coreResponsiveRules}`
   };
 
   const systemInstruction = roleInstructions[coachRole] || roleInstructions['all-round'];
@@ -1249,24 +1302,32 @@ Guidelines:
   const firstUserIdx = filteredMsgs.findIndex((m: any) => m.sender === 'user');
   const relevantMsgs = firstUserIdx >= 0 ? filteredMsgs.slice(firstUserIdx).slice(-14) : [];
 
-  const historyContents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+  const interactionInput: Array<{
+    type: 'user_input' | 'model_output';
+    content: Array<{ type: 'text'; text: string }>;
+  }> = [];
+
   for (const msg of relevantMsgs) {
-    const role: 'user' | 'model' = msg.sender === 'user' ? 'user' : 'model';
+    const turnType: 'user_input' | 'model_output' =
+      msg.sender === 'user' ? 'user_input' : 'model_output';
     const text = String(msg.text).trim();
     if (!text) continue;
 
-    if (historyContents.length > 0 && historyContents[historyContents.length - 1].role === role) {
-      historyContents[historyContents.length - 1].parts[0].text += `\n\n${text}`;
+    if (
+      interactionInput.length > 0 &&
+      interactionInput[interactionInput.length - 1].type === turnType
+    ) {
+      interactionInput[interactionInput.length - 1].content[0].text += `\n\n${text}`;
     } else {
-      historyContents.push({ role, parts: [{ text }] });
+      interactionInput.push({ type: turnType, content: [{ type: 'text', text }] });
     }
   }
 
-  return { systemInstruction, historyContents };
+  return { systemInstruction, interactionInput };
 }
 
 /**
- * 2a. POST /api/ai/chat/stream - Sub-second SSE Streaming AI Coach
+ * 2a. POST /api/ai/chat/stream - Sub-second SSE Streaming AI Coach via Gemini Interactions API
  */
 app.post('/api/ai/chat/stream', async (req: Request, res: Response) => {
   const {
@@ -1283,6 +1344,25 @@ app.post('/api/ai/chat/stream', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Messages array is required' });
   }
 
+  if (!ai) {
+    return res.status(503).json({
+      error: 'Gemini API key is not configured on the server. Please set GEMINI_API_KEY in Settings > Secrets.'
+    });
+  }
+
+  const { systemInstruction, interactionInput } = buildCoachPromptAndHistory({
+    messages,
+    targetLanguage,
+    userLevel,
+    nativeLanguage,
+    currentTopic,
+    coachRole
+  });
+
+  if (interactionInput.length === 0) {
+    return res.status(400).json({ error: 'Please enter a message to send to the AI.' });
+  }
+
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -1294,60 +1374,37 @@ app.post('/api/ai/chat/stream', async (req: Request, res: Response) => {
     } catch {}
   };
 
-  const fallbackPayload = generateAccurateAiCoachReply({
-    messages,
-    targetLanguage,
-    userLevel,
-    currentTopic
-  });
-
-  const { systemInstruction, historyContents } = buildCoachPromptAndHistory({
-    messages,
-    targetLanguage,
-    userLevel,
-    nativeLanguage,
-    currentTopic,
-    coachRole
-  });
-
-  if (!ai || Date.now() < geminiQuotaCooldownUntil || historyContents.length === 0) {
-    sendEvent({ chunk: fallbackPayload.replyText });
-    sendEvent({
-      done: true,
-      modeUsed: 'linguistic-engine',
-      modelUsed: 'offline-linguistic-engine',
-      suggestions: fallbackPayload.suggestions
-    });
-    return res.end();
-  }
-
-  const targetModel =
+  const requestedModel =
     model === AI_FAST_FALLBACK_MODEL ? AI_FAST_FALLBACK_MODEL : AI_PRIMARY_MODEL;
+  const initialModel =
+    requestedModel === AI_PRIMARY_MODEL && Date.now() < geminiPrimaryOverloadedUntil
+      ? AI_FAST_FALLBACK_MODEL
+      : requestedModel;
 
-  const tryStreamModel = async (chosenModel: string): Promise<boolean> => {
+  const tryStreamModel = async (chosenModel: string, timeoutMs: number): Promise<boolean> => {
     const stream = await withAiTimeout(
-      ai.models.generateContentStream({
+      ai.interactions.create({
         model: chosenModel,
-        contents: historyContents,
-        config: {
-          systemInstruction,
-          thinkingConfig: {
-            thinkingLevel:
-              chosenModel === AI_FAST_FALLBACK_MODEL
-                ? ThinkingLevel.MINIMAL
-                : ThinkingLevel.LOW
-          }
-        }
+        input: interactionInput,
+        system_instruction: systemInstruction,
+        ...(chosenModel === AI_PRIMARY_MODEL
+          ? { generation_config: { thinking_level: 'low' as const } }
+          : {}),
+        stream: true,
+        store: false
       }),
-      12000
+      timeoutMs
     );
 
     let fullText = '';
-    for await (const chunk of stream) {
-      const textChunk = chunk?.text || '';
-      if (textChunk) {
-        fullText += textChunk;
-        sendEvent({ chunk: textChunk });
+    for await (const event of stream) {
+      if (
+        event.event_type === 'step.delta' &&
+        event.delta?.type === 'text' &&
+        event.delta.text
+      ) {
+        fullText += event.delta.text;
+        sendEvent({ chunk: event.delta.text });
       }
     }
 
@@ -1356,41 +1413,45 @@ app.post('/api/ai/chat/stream', async (req: Request, res: Response) => {
       sendEvent({
         done: true,
         modeUsed: 'gemini',
-        modelUsed: chosenModel,
-        suggestions: fallbackPayload.suggestions
+        modelUsed: chosenModel
       });
       return true;
     }
     return false;
   };
 
+  let lastErr: any = null;
   try {
-    const ok = await tryStreamModel(targetModel);
+    const ok = await tryStreamModel(
+      initialModel,
+      initialModel === AI_PRIMARY_MODEL ? 6500 : 18000
+    );
     if (ok) return res.end();
   } catch (err: any) {
-    if (isQuotaOrRateLimitError(err)) {
-      geminiQuotaCooldownUntil = Date.now() + 60000;
+    lastErr = err;
+    if (isPrimaryOverloadOrTimeoutError(err) && initialModel === AI_PRIMARY_MODEL) {
+      geminiPrimaryOverloadedUntil = Date.now() + 90000;
     }
-    if (targetModel !== AI_FAST_FALLBACK_MODEL) {
+    if (initialModel !== AI_FAST_FALLBACK_MODEL) {
       try {
-        const okLite = await tryStreamModel(AI_FAST_FALLBACK_MODEL);
+        const okLite = await tryStreamModel(AI_FAST_FALLBACK_MODEL, 18000);
         if (okLite) return res.end();
-      } catch {}
+      } catch (liteErr: any) {
+        lastErr = liteErr;
+      }
     }
   }
 
-  sendEvent({ chunk: fallbackPayload.replyText });
-  sendEvent({
-    done: true,
-    modeUsed: 'linguistic-engine',
-    modelUsed: 'offline-linguistic-engine',
-    suggestions: fallbackPayload.suggestions
-  });
+  if (isQuotaOrRateLimitError(lastErr)) {
+    geminiQuotaCooldownUntil = Date.now() + 60000;
+  }
+  const clientErr = formatGeminiErrorForClient(lastErr);
+  sendEvent({ error: clientErr.error });
   return res.end();
 });
 
 /**
- * 2b. POST /api/ai/chat - Fast & Accurate AI Coach & Conversational Assistant
+ * 2b. POST /api/ai/chat - Fast & Accurate AI Coach via Gemini Interactions API
  */
 app.post('/api/ai/chat', async (req: Request, res: Response) => {
   try {
@@ -1408,22 +1469,13 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Messages array is required' });
     }
 
-    const fallbackPayload = generateAccurateAiCoachReply({
-      messages,
-      targetLanguage,
-      userLevel,
-      currentTopic
-    });
-
-    if (!ai || Date.now() < geminiQuotaCooldownUntil) {
-      return res.json({
-        ...fallbackPayload,
-        modelUsed: 'offline-linguistic-engine',
-        coachRole
+    if (!ai) {
+      return res.status(503).json({
+        error: 'Gemini API key is not configured on the server. Please set GEMINI_API_KEY in Settings > Secrets.'
       });
     }
 
-    const { systemInstruction, historyContents } = buildCoachPromptAndHistory({
+    const { systemInstruction, interactionInput } = buildCoachPromptAndHistory({
       messages,
       targetLanguage,
       userLevel,
@@ -1432,97 +1484,80 @@ app.post('/api/ai/chat', async (req: Request, res: Response) => {
       coachRole
     });
 
-    const targetModel =
-      model === AI_FAST_FALLBACK_MODEL ? AI_FAST_FALLBACK_MODEL : AI_PRIMARY_MODEL;
-
-    if (historyContents.length === 0) {
-      return res.json({
-        ...fallbackPayload,
-        modelUsed: targetModel,
-        coachRole
-      });
+    if (interactionInput.length === 0) {
+      return res.status(400).json({ error: 'Please enter a message to send to the AI.' });
     }
 
-    try {
-      const response = await withAiTimeout(
-        ai.models.generateContent({
-          model: targetModel,
-          contents: historyContents,
-          config: {
-            systemInstruction,
-            thinkingConfig: {
-              thinkingLevel:
-                targetModel === AI_FAST_FALLBACK_MODEL
-                  ? ThinkingLevel.MINIMAL
-                  : ThinkingLevel.LOW
-            }
-          }
-        }),
-        11000
-      );
+    const requestedModel =
+      model === AI_FAST_FALLBACK_MODEL ? AI_FAST_FALLBACK_MODEL : AI_PRIMARY_MODEL;
+    const initialModel =
+      requestedModel === AI_PRIMARY_MODEL && Date.now() < geminiPrimaryOverloadedUntil
+        ? AI_FAST_FALLBACK_MODEL
+        : requestedModel;
 
-      const replyText = response.text ? response.text.trim() : '';
+    const runModel = async (chosenModel: string, timeoutMs: number): Promise<string> => {
+      const interaction = await withAiTimeout(
+        ai.interactions.create({
+          model: chosenModel,
+          input: interactionInput,
+          system_instruction: systemInstruction,
+          ...(chosenModel === AI_PRIMARY_MODEL
+            ? { generation_config: { thinking_level: 'low' as const } }
+            : {}),
+          store: false
+        }),
+        timeoutMs
+      );
+      return interaction.output_text?.trim() || '';
+    };
+
+    let lastErr: any = null;
+    try {
+      const replyText = await runModel(
+        initialModel,
+        initialModel === AI_PRIMARY_MODEL ? 6500 : 18000
+      );
       if (replyText) {
         consecutiveQuotaFailures = 0;
         return res.json({
           replyText,
-          suggestions: fallbackPayload.suggestions,
           modeUsed: 'gemini',
-          modelUsed: targetModel,
+          modelUsed: initialModel,
           coachRole
         });
       }
     } catch (genErr: any) {
-      if (isQuotaOrRateLimitError(genErr)) {
-        geminiQuotaCooldownUntil = Date.now() + 60000;
-        console.warn(`[Server AI] ${targetModel} rate quota limit reached, engaging fast model fallback`);
+      lastErr = genErr;
+      if (isPrimaryOverloadOrTimeoutError(genErr) && initialModel === AI_PRIMARY_MODEL) {
+        geminiPrimaryOverloadedUntil = Date.now() + 90000;
       }
 
-      if (targetModel !== AI_FAST_FALLBACK_MODEL) {
+      if (initialModel !== AI_FAST_FALLBACK_MODEL) {
         try {
-          const fastResponse = await withAiTimeout(
-            ai.models.generateContent({
-              model: AI_FAST_FALLBACK_MODEL,
-              contents: historyContents,
-              config: {
-                systemInstruction,
-                thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL }
-              }
-            }),
-            8000
-          );
-          const replyText = fastResponse.text ? fastResponse.text.trim() : '';
+          const replyText = await runModel(AI_FAST_FALLBACK_MODEL, 18000);
           if (replyText) {
+            consecutiveQuotaFailures = 0;
             return res.json({
               replyText,
-              suggestions: fallbackPayload.suggestions,
               modeUsed: 'gemini',
               modelUsed: AI_FAST_FALLBACK_MODEL,
               coachRole
             });
           }
-        } catch {}
+        } catch (liteErr: any) {
+          lastErr = liteErr;
+        }
       }
     }
 
-    return res.json({
-      ...fallbackPayload,
-      modelUsed: 'offline-linguistic-engine',
-      coachRole
-    });
-  } catch {
-    console.log('[Server AI] Chat request fallback engaged');
-    const { messages = [], targetLanguage = 'English', userLevel = 'B1', currentTopic, coachRole = 'all-round' } = req.body || {};
-    return res.json({
-      ...generateAccurateAiCoachReply({
-        messages,
-        targetLanguage,
-        userLevel,
-        currentTopic
-      }),
-      modelUsed: 'offline-linguistic-engine',
-      coachRole
-    });
+    if (isQuotaOrRateLimitError(lastErr)) {
+      geminiQuotaCooldownUntil = Date.now() + 60000;
+    }
+    const clientErr = formatGeminiErrorForClient(lastErr);
+    return res.status(clientErr.status).json({ error: clientErr.error });
+  } catch (err: any) {
+    const clientErr = formatGeminiErrorForClient(err);
+    return res.status(clientErr.status).json({ error: clientErr.error });
   }
 });
 
@@ -2145,6 +2180,25 @@ function resolveTeacherPassesForUser(userId?: string, userEmail?: string): Teach
   return [];
 }
 
+function checkTeacherRoomAccess(
+  roomId: string,
+  userId?: string,
+  userEmail?: string,
+  roomMeta?: any
+) {
+  const storedRoom = roomMeta || findRoomByCode(Array.from(customRooms.values()), roomId);
+  const passes = resolveTeacherPassesForUser(userId, userEmail);
+  return evaluateTeacherRoomAccess({
+    roomId,
+    roomKind: storedRoom?.roomKind,
+    explicitTeacherId: storedRoom?.teacherId || storedRoom?.host?.id || undefined,
+    knownTeacherIds: Array.from(customTeachers.keys()),
+    userId,
+    passes,
+    nowMs: Date.now()
+  });
+}
+
 loadPersistedTeacherPasses();
 loadPersistedTeacherApplications();
 
@@ -2496,11 +2550,12 @@ app.post('/api/teachers/access/pay', (req: Request, res: Response) => {
 
   const cleanUserId = String(userId || '').trim();
   const cleanTeacherId = String(teacherId || '').trim();
+  const expectedAmount = getTeacherMonthlyPriceInr(cleanTeacherId);
   if (!cleanUserId) {
     return res.status(400).json({ error: 'A valid learner ID is required to activate teacher access.' });
   }
   if (!cleanTeacherId) {
-    return res.status(400).json({ error: 'Please select a specific teacher to unlock for ₹999 / month.' });
+    return res.status(400).json({ error: 'Please select a specific teacher to unlock for 1 month.' });
   }
 
   const nowMs = Date.now();
@@ -2508,7 +2563,8 @@ app.post('/api/teachers/access/pay', (req: Request, res: Response) => {
   const validation = validateTeacherPaymentInput(
     {
       paymentMethod: resolvedMethod,
-      amountInr: amountInr !== undefined ? Number(amountInr) : TEACHER_ACCESS_PRICE_INR,
+      teacherId: cleanTeacherId,
+      amountInr: amountInr !== undefined ? Number(amountInr) : expectedAmount,
       qrConfirmed: Boolean(qrConfirmed),
       transactionReference
     },
@@ -2666,8 +2722,9 @@ app.post('/api/teachers/bookings', (req: Request, res: Response) => {
 
   const passes = resolveTeacherPassesForUser(booking.studentId, userEmail);
   if (!hasActiveAccessForTeacher(passes, booking.teacherId, Date.now())) {
+    const requiredPrice = getTeacherMonthlyPriceInr(booking.teacherId);
     return res.status(402).json({
-      error: `Unlock this teacher for ₹${TEACHER_ACCESS_PRICE_INR} (1 month) to book lessons.`,
+      error: `Unlock this teacher for ₹${requiredPrice} (1 month) to book lessons.`,
       code: 'TEACHER_PASS_REQUIRED',
       teacherId: booking.teacherId
     });
@@ -2726,22 +2783,14 @@ app.post('/api/rooms', (req: Request, res: Response) => {
   if (!room || !room.id) {
     return res.status(400).json({ error: 'Valid room object with id required' });
   }
-  if (room.roomKind === 'teacher-classroom' || isTeacherClassroomRoomId(room.id)) {
-    const passes = resolveTeacherPassesForUser(userId, userEmail);
-    const targetTeacherId =
-      room.teacherId ||
-      room.host?.id ||
-      extractTeacherIdFromRoomId(
-        room.id,
-        Array.from(customTeachers.keys())
-      );
-    if (!hasActiveAccessForTeacher(passes, targetTeacherId, Date.now())) {
-      return res.status(402).json({
-        error: `Entering a 1-on-1 teacher classroom requires an active ₹${TEACHER_ACCESS_PRICE_INR} monthly pass for this teacher.`,
-        code: 'TEACHER_PASS_REQUIRED',
-        teacherId: targetTeacherId
-      });
-    }
+  const access = checkTeacherRoomAccess(room.id, userId, userEmail, room);
+  if (!access.allowed) {
+    const requiredPrice = getTeacherMonthlyPriceInr(access.teacherId);
+    return res.status(402).json({
+      error: `Entering a 1-on-1 teacher chat & classroom requires an active ₹${requiredPrice} monthly pass for this teacher.`,
+      code: 'TEACHER_PASS_REQUIRED',
+      teacherId: access.teacherId
+    });
   }
   customRooms.set(room.id, room);
   return res.json({ success: true, room });
@@ -2755,6 +2804,17 @@ app.get('/api/rooms/:roomId', (req: Request, res: Response) => {
 // 7. GET /api/rooms/:roomId/messages - Get persistent room chat history
 app.get('/api/rooms/:roomId/messages', (req: Request, res: Response) => {
   const { roomId } = req.params;
+  const userId = String(req.query.userId || '').trim();
+  const userEmail = String(req.query.email || req.query.userEmail || '').trim();
+  const access = checkTeacherRoomAccess(roomId, userId, userEmail);
+  if (!access.allowed) {
+    const requiredPrice = getTeacherMonthlyPriceInr(access.teacherId);
+    return res.status(402).json({
+      error: `This teacher chat is locked. Pay ₹${requiredPrice} to unlock it for 1 month.`,
+      code: 'TEACHER_PASS_REQUIRED',
+      teacherId: access.teacherId
+    });
+  }
   const messages = roomChatHistory.get(roomId) || [];
   return res.json({ messages });
 });
@@ -2762,9 +2822,22 @@ app.get('/api/rooms/:roomId/messages', (req: Request, res: Response) => {
 // 8. POST /api/rooms/:roomId/messages - Send chat message with idempotent broadcast
 app.post('/api/rooms/:roomId/messages', (req: Request, res: Response) => {
   const { roomId } = req.params;
-  const { message } = req.body;
+  const { message, userId, userEmail } = req.body || {};
   if (!message || !message.id) {
     return res.status(400).json({ error: 'Valid message object required' });
+  }
+
+  const effectiveUserId = String(
+    userId || (typeof message.senderId === 'string' ? message.senderId.split('__')[0] : '')
+  ).trim();
+  const access = checkTeacherRoomAccess(roomId, effectiveUserId, userEmail);
+  if (!access.allowed) {
+    const requiredPrice = getTeacherMonthlyPriceInr(access.teacherId);
+    return res.status(402).json({
+      error: `This teacher chat is locked. Pay ₹${requiredPrice} to unlock it for 1 month.`,
+      code: 'TEACHER_PASS_REQUIRED',
+      teacherId: access.teacherId
+    });
   }
 
   const isNew = addRoomChatMessage(roomId, message);
@@ -2792,6 +2865,18 @@ app.post('/api/webrtc/signal', (req: Request, res: Response) => {
   }
 
   if (signal.type === 'chat-message' && signal.roomId && signal.message) {
+    const effectiveUserId = String(
+      signal.userId || (typeof signal.senderId === 'string' ? signal.senderId.split('__')[0] : '')
+    ).trim();
+    const access = checkTeacherRoomAccess(signal.roomId, effectiveUserId, signal.userEmail);
+    if (!access.allowed) {
+      const requiredPrice = getTeacherMonthlyPriceInr(access.teacherId);
+      return res.status(402).json({
+        error: `This teacher chat is locked. Pay ₹${requiredPrice} to unlock it for 1 month.`,
+        code: 'TEACHER_PASS_REQUIRED',
+        teacherId: access.teacherId
+      });
+    }
     const isNew = addRoomChatMessage(signal.roomId, signal.message);
     if (isNew) {
       broadcastToRoom(signal.roomId, signal, undefined, signal.senderId);
@@ -2864,6 +2949,7 @@ async function startServer() {
 
   wss.on('connection', (ws: WebSocket, req) => {
     let clientUserId: string | null = null;
+    let clientUserEmail: string | null = null;
     let clientPeerId: string | null = null;
     let clientRoomId: string | null = null;
 
@@ -2891,6 +2977,9 @@ async function startServer() {
           case 'register-user': {
             const { user, peerId } = payload;
             if (user && user.id) {
+              if (user.email) {
+                clientUserEmail = String(user.email).trim().toLowerCase();
+              }
               const effectivePeerId = peerId || clientPeerId || user.id;
               const deviceType: 'mobile' | 'desktop' =
                 user.device || (req.headers['user-agent']?.includes('Mobile') ? 'mobile' : 'desktop');
@@ -2961,6 +3050,29 @@ async function startServer() {
                   break;
                 }
               }
+            }
+
+            if (user.email) {
+              clientUserEmail = String(user.email).trim().toLowerCase();
+            }
+
+            const access = checkTeacherRoomAccess(
+              roomId,
+              user.id || clientUserId || undefined,
+              user.email || clientUserEmail || undefined,
+              roomMeta || existingCustomRoom
+            );
+            if (!access.allowed) {
+              const requiredPrice = getTeacherMonthlyPriceInr(access.teacherId);
+              ws.send(
+                JSON.stringify({
+                  type: 'teacher-pass-required',
+                  roomId,
+                  teacherId: access.teacherId,
+                  error: `This teacher chat is locked. Pay ₹${requiredPrice} to unlock it for 1 month.`
+                })
+              );
+              break;
             }
 
             // Leave previous room cleanly if switching rooms on the same socket
@@ -3251,8 +3363,27 @@ async function startServer() {
           }
 
           case 'chat-message': {
-            const { roomId, message } = payload;
+            const { roomId, message, userId, userEmail } = payload;
             if (roomId && message && message.id) {
+              const effectiveUserId = String(
+                userId ||
+                  clientUserId ||
+                  (typeof message.senderId === 'string' ? message.senderId.split('__')[0] : '')
+              ).trim();
+              const effectiveEmail = String(userEmail || clientUserEmail || '').trim();
+              const access = checkTeacherRoomAccess(roomId, effectiveUserId, effectiveEmail);
+              if (!access.allowed) {
+                const requiredPrice = getTeacherMonthlyPriceInr(access.teacherId);
+                ws.send(
+                  JSON.stringify({
+                    type: 'teacher-pass-required',
+                    roomId,
+                    teacherId: access.teacherId,
+                    error: `This teacher chat is locked. Pay ₹${requiredPrice} to unlock it for 1 month.`
+                  })
+                );
+                break;
+              }
               const isNew = addRoomChatMessage(roomId, message);
               if (isNew) {
                 broadcastToRoom(
@@ -3400,6 +3531,30 @@ async function startServer() {
   app.get('/api/health', (_req: Request, res: Response) => {
     res.status(200).json({ ok: true, status: 'ready' });
   });
+
+  const sendApkDownload = (_req: Request, res: Response) => {
+    const apkPath = path.resolve(process.cwd(), 'LernWelt.apk');
+    if (!fs.existsSync(apkPath)) {
+      return res.status(404).json({ error: 'LernWelt.apk is not available yet.' });
+    }
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename="LernWelt.apk"; filename*=UTF-8\'\'LernWelt.apk'
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.setHeader('Accept-Ranges', 'bytes');
+    return res.sendFile(apkPath, (err) => {
+      if (err && !res.headersSent) {
+        res.status(500).json({ error: 'Unable to send LernWelt.apk right now.' });
+      }
+    });
+  };
+
+  app.get(['/api/download/apk', '/download/LernWelt.apk', '/LernWelt.apk'], sendApkDownload);
 
   const distPath = path.resolve(process.cwd(), 'dist');
   const indexHtmlPath = path.resolve(distPath, 'index.html');

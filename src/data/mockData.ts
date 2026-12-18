@@ -72,7 +72,7 @@ export const INITIAL_USER_PROFILE: UserProfile = {
     { language: 'Spanish', level: 'A2', goal: 'Conversational fluency for travel in Andalusia' }
   ],
   bio: 'Software engineer passionate about languages and cultural exchange. Learning German and practicing Spanish. Love tech, hiking, coffee, and philosophy.',
-  country: 'United States',
+  country: 'Global',
   timezone: 'UTC-5 (EST)',
   interests: ['Tech & AI', 'Hiking', 'Coffee Culture', 'Cinema', 'European History'],
   streakDays: 0,

@@ -433,7 +433,7 @@ export function dispatchBrowserEventNotification(
     const instance = new api(title, {
       body,
       tag: alert.triggerKey,
-      icon: '/assets/aistudio/image_33110acb.png',
+      icon: '/assets/aistudio/image_ea8d75fb.png',
       requireInteraction: false
     });
 

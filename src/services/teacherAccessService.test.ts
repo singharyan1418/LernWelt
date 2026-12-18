@@ -5,9 +5,11 @@ import {
   TEACHER_ACCESS_PRICE_INR,
   addOneMonthFromDate,
   createTeacherAccessPass,
+  evaluateTeacherRoomAccess,
   extractTeacherIdFromRoomId,
   getTeacherAccessStatus,
   getTeacherAccessStatusForTeacher,
+  getTeacherMonthlyPriceInr,
   hasActiveAccessForTeacher,
   isTeacherAccessActive,
   isTeacherClassroomRoomId,
@@ -53,12 +55,14 @@ describe('teacherAccessService (per-teacher ₹999 QR-only monthly gate)', () =>
       teacherName: 'Dr. Hannah Lindner',
       userName: 'Aryan',
       paymentMethod: 'qr',
-      paymentSummary: 'QR Payment · ₹999',
+      paymentSummary: 'QR Payment · ₹1',
       paidAt
     });
 
     assert.equal(pass.teacherId, 'teacher_de_hannah');
-    assert.equal(pass.amountInr, TEACHER_ACCESS_PRICE_INR);
+    assert.equal(pass.amountInr, 1);
+    assert.equal(getTeacherMonthlyPriceInr('teacher_de_hannah'), 1);
+    assert.equal(getTeacherMonthlyPriceInr('teacher_es_mateo'), TEACHER_ACCESS_PRICE_INR);
     assert.equal(pass.currency, 'INR');
     assert.equal(pass.expiresAt, Date.UTC(2026, 5, 5, 10, 0, 0)); // June 5, 2026
 
@@ -67,6 +71,7 @@ describe('teacherAccessService (per-teacher ₹999 QR-only monthly gate)', () =>
     assert.equal(activeStatus.hasActiveAccess, true);
     assert.equal(activeStatus.isExpired, false);
     assert.equal(activeStatus.remainingDays, 16);
+    assert.equal(activeStatus.amountInr, 1);
     assert.equal(activeStatus.teacherId, 'teacher_de_hannah');
 
     // Expired right at expiresAt
@@ -76,7 +81,7 @@ describe('teacherAccessService (per-teacher ₹999 QR-only monthly gate)', () =>
     assert.equal(expiredStatus.remainingDays, 0);
   });
 
-  it('isolates ₹999 unlocks per individual teacher and supports unlocking others separately', () => {
+  it('isolates per-teacher unlocks and keeps ₹1 strictly on Dr. Hannah Lindner while others stay ₹999', () => {
     const paidHannah = Date.UTC(2026, 4, 5, 10, 0, 0);
     const paidMateo = Date.UTC(2026, 4, 12, 11, 0, 0);
 
@@ -85,20 +90,19 @@ describe('teacherAccessService (per-teacher ₹999 QR-only monthly gate)', () =>
       teacherId: 'teacher_de_hannah',
       teacherName: 'Dr. Hannah Lindner',
       paymentMethod: 'qr',
-      paymentSummary: 'QR Payment · ₹999',
+      paymentSummary: 'QR Payment · ₹1',
       paidAt: paidHannah
     });
 
-    // Paying ₹999 for Hannah unlocks ONLY Hannah, leaving Mateo locked
+    // Paying ₹1 for Hannah unlocks ONLY Hannah, leaving Mateo locked at ₹999
     let passes = upsertTeacherAccessPass([], hannahPass);
     assert.equal(hasActiveAccessForTeacher(passes, 'teacher_de_hannah', paidHannah + 1000), true);
     assert.equal(hasActiveAccessForTeacher(passes, 'teacher_es_mateo', paidHannah + 1000), false);
-    assert.equal(
-      getTeacherAccessStatusForTeacher(passes, 'teacher_es_mateo', paidHannah + 1000).hasActiveAccess,
-      false
-    );
+    const mateoLocked = getTeacherAccessStatusForTeacher(passes, 'teacher_es_mateo', paidHannah + 1000);
+    assert.equal(mateoLocked.hasActiveAccess, false);
+    assert.equal(mateoLocked.amountInr, 999);
 
-    // Paying another ₹999 for Mateo unlocks Mateo independently while keeping Hannah's pass intact
+    // Paying ₹999 for Mateo unlocks Mateo independently while keeping Hannah's ₹1 pass intact
     const mateoPass = createTeacherAccessPass({
       userId: 'usr_123',
       teacherId: 'teacher_es_mateo',
@@ -107,6 +111,7 @@ describe('teacherAccessService (per-teacher ₹999 QR-only monthly gate)', () =>
       paymentSummary: 'QR Payment · ₹999',
       paidAt: paidMateo
     });
+    assert.equal(mateoPass.amountInr, 999);
     passes = upsertTeacherAccessPass(passes, mateoPass);
 
     assert.equal(passes.length, 2);
@@ -115,31 +120,48 @@ describe('teacherAccessService (per-teacher ₹999 QR-only monthly gate)', () =>
     assert.equal(hasActiveAccessForTeacher(passes, 'teacher_fr_claire', paidMateo + 1000), false);
   });
 
-  it('rejects legacy passes missing teacherId and passes with tampered price below ₹999', () => {
+  it('rejects legacy passes missing teacherId and passes with tampered price below each teacher price', () => {
     const paidAt = Date.UTC(2026, 4, 5, 10, 0, 0);
-    const pass = createTeacherAccessPass({
+    const mateoPass = createTeacherAccessPass({
       userId: 'usr_123',
-      teacherId: 'teacher_de_hannah',
+      teacherId: 'teacher_es_mateo',
       paymentMethod: 'qr',
       paymentSummary: 'QR Payment · ₹999',
       paidAt
     });
-    const tamperedPrice = { ...pass, amountInr: 1 };
-    assert.equal(isTeacherAccessActive(tamperedPrice, paidAt + 1000), false);
+    const tamperedMateoPrice = { ...mateoPass, amountInr: 1 };
+    assert.equal(isTeacherAccessActive(tamperedMateoPrice, paidAt + 1000), false);
 
-    const legacyGlobalPass = { ...pass, teacherId: '' } as TeacherAccessPass;
+    const hannahPass = createTeacherAccessPass({
+      userId: 'usr_123',
+      teacherId: 'teacher_de_hannah',
+      paymentMethod: 'qr',
+      paymentSummary: 'QR Payment · ₹1',
+      paidAt
+    });
+    assert.equal(isTeacherAccessActive({ ...hannahPass, amountInr: 0 }, paidAt + 1000), false);
+
+    const legacyGlobalPass = { ...mateoPass, teacherId: '' } as TeacherAccessPass;
     assert.equal(isTeacherAccessActive(legacyGlobalPass, paidAt + 1000), false);
-    assert.equal(normalizeTeacherAccessPassList([legacyGlobalPass, pass]).length, 1);
+    assert.equal(normalizeTeacherAccessPassList([legacyGlobalPass, mateoPass, hannahPass]).length, 2);
   });
 
   it('enforces QR-only payment validation and points to the user QR image', () => {
     const now = Date.UTC(2026, 4, 5, 10, 0, 0);
     assert.equal(PAYMENT_QR_IMAGE_URL, '/assets/aistudio/payment_qr_only.png');
 
-    // Reject wrong amount
+    // Reject wrong amount for ₹999 teacher and ₹1 teacher
     assert.equal(
-      validateTeacherPaymentInput({ paymentMethod: 'qr', amountInr: 500, qrConfirmed: true }, now).valid,
+      validateTeacherPaymentInput({ paymentMethod: 'qr', teacherId: 'teacher_es_mateo', amountInr: 1, qrConfirmed: true }, now).valid,
       false
+    );
+    assert.equal(
+      validateTeacherPaymentInput({ paymentMethod: 'qr', teacherId: 'teacher_de_hannah', amountInr: 999, qrConfirmed: true }, now).valid,
+      false
+    );
+    assert.equal(
+      validateTeacherPaymentInput({ paymentMethod: 'qr', teacherId: 'teacher_de_hannah', amountInr: 1, qrConfirmed: true }, now).valid,
+      true
     );
 
     // Reject non-QR methods
@@ -205,5 +227,90 @@ describe('teacherAccessService (per-teacher ₹999 QR-only monthly gate)', () =>
       'teacher_es_mateo'
     );
     assert.equal(extractTeacherIdFromRoomId('de-berlin-cafe'), null);
+  });
+
+  it('gates teacher classroom and chat access strictly per teacher and expiry timestamp', () => {
+    const paidAt = Date.UTC(2026, 4, 5, 10, 0, 0);
+    const hannahPass = createTeacherAccessPass({
+      userId: 'usr_123',
+      teacherId: 'teacher_de_hannah',
+      paymentMethod: 'qr',
+      paymentSummary: 'QR Payment · ₹999',
+      paidAt
+    });
+
+    // Regular public language room stays open without payment
+    assert.deepEqual(
+      evaluateTeacherRoomAccess({
+        roomId: 'de-berlin-cafe',
+        userId: 'usr_123',
+        passes: [],
+        nowMs: paidAt + 1000
+      }),
+      { allowed: true, requiresPayment: false, teacherId: null }
+    );
+
+    // Unpaid user is blocked from Hannah's chat room
+    assert.deepEqual(
+      evaluateTeacherRoomAccess({
+        roomId: 'teacher-room-teacher_de_hannah',
+        userId: 'usr_123',
+        passes: [],
+        nowMs: paidAt + 1000
+      }),
+      { allowed: false, requiresPayment: true, teacherId: 'teacher_de_hannah' }
+    );
+
+    // Paid for Hannah unlocks Hannah's direct & booking chat rooms, NOT Mateo's
+    assert.equal(
+      evaluateTeacherRoomAccess({
+        roomId: 'teacher-room-teacher_de_hannah',
+        userId: 'usr_123',
+        passes: [hannahPass],
+        nowMs: paidAt + 1000
+      }).allowed,
+      true
+    );
+    assert.equal(
+      evaluateTeacherRoomAccess({
+        roomId: 'teacher-room-teacher_de_hannah-booking_sample_01',
+        knownTeacherIds: ['teacher_de_hannah', 'teacher_es_mateo'],
+        userId: 'usr_123',
+        passes: [hannahPass],
+        nowMs: paidAt + 1000
+      }).allowed,
+      true
+    );
+    assert.equal(
+      evaluateTeacherRoomAccess({
+        roomId: 'teacher-room-teacher_es_mateo',
+        userId: 'usr_123',
+        passes: [hannahPass],
+        nowMs: paidAt + 1000
+      }).allowed,
+      false
+    );
+
+    // After 1 full month, Hannah's chat room locks again automatically
+    assert.equal(
+      evaluateTeacherRoomAccess({
+        roomId: 'teacher-room-teacher_de_hannah',
+        userId: 'usr_123',
+        passes: [hannahPass],
+        nowMs: hannahPass.expiresAt
+      }).allowed,
+      false
+    );
+
+    // Teacher can enter their own classroom without buying a learner pass
+    assert.equal(
+      evaluateTeacherRoomAccess({
+        roomId: 'teacher-room-teacher_es_mateo',
+        userId: 'teacher_es_mateo',
+        passes: [],
+        nowMs: paidAt + 1000
+      }).allowed,
+      true
+    );
   });
 });

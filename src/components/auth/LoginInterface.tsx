@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { motion } from 'motion/react';
 import {
-  GraduationCap,
   Mail,
   Lock,
   User,
@@ -28,6 +27,7 @@ import {
   t
 } from '../../services/uiLocalization';
 import { BRAND_IMAGES } from '../../utils/brandAssets';
+import { SUPPORTED_COUNTRY_OPTIONS } from '../../services/countryMonumentLogic';
 
 interface LoginInterfaceProps {
   onLoginSuccess: (
@@ -274,8 +274,12 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
           {/* Top Brand Header */}
           <div className="relative z-10 p-8 flex items-center justify-between">
             <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-lg bg-[#161D27]/95 border border-[#293342] flex items-center justify-center">
-                <GraduationCap className="w-4 h-4 text-[#6485F5]" />
+              <div className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 overflow-hidden">
+                <img
+                  src={BRAND_IMAGES.logo}
+                  alt="LernWelt logo"
+                  className="w-full h-full object-contain"
+                />
               </div>
               <span className="text-xl font-bold tracking-tight text-[#F0F2F5]">LernWelt</span>
             </div>
@@ -345,8 +349,12 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
             {/* Mobile Brand Header */}
             <div className="flex lg:hidden items-center justify-between mb-6 pb-4 border-b border-slate-200 dark:border-[#293342]">
               <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-[#1B2430] border border-slate-200 dark:border-[#293342] flex items-center justify-center">
-                  <GraduationCap className="w-4 h-4 text-indigo-600 dark:text-[#6485F5]" />
+                <div className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 overflow-hidden">
+                  <img
+                    src={BRAND_IMAGES.logo}
+                    alt="LernWelt logo"
+                    className="w-full h-full object-contain"
+                  />
                 </div>
                 <span className="font-bold text-lg text-slate-900 dark:text-[#F0F2F5]">LernWelt</span>
               </div>
@@ -534,12 +542,18 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
                     <input
                       id="login-country"
                       type="text"
+                      list="login-country-options"
                       value={country}
                       onChange={(e) => setCountry(e.target.value)}
                       placeholder="Germany, India, United States..."
                       autoComplete="country-name"
                       className="w-full bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] rounded-lg px-3.5 py-2 text-sm text-slate-900 dark:text-[#F0F2F5] placeholder-slate-400 dark:placeholder-[#9BA6B2] focus:outline-none focus:border-[#6485F5] transition-colors duration-150"
                     />
+                    <datalist id="login-country-options">
+                      {SUPPORTED_COUNTRY_OPTIONS.map((countryName) => (
+                        <option key={countryName} value={countryName} />
+                      ))}
+                    </datalist>
                   </div>
                 </div>
               )}

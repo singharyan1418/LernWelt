@@ -5,12 +5,27 @@ import {
 } from '../types';
 
 export const TEACHER_ACCESS_PRICE_INR = 999;
+export const TEACHER_MONTHLY_PRICE_OVERRIDES_INR: Record<string, number> = {
+  teacher_de_hannah: 1
+};
 export const TEACHER_ACCESS_CURRENCY = 'INR' as const;
 export const TEACHER_ACCESS_STORAGE_PREFIX = 'lernwelt_teacher_access_v2';
 export const PAYMENT_QR_IMAGE_URL = '/assets/aistudio/payment_qr_only.png';
 
+/**
+ * Returns the authoritative monthly pass price in INR for a given teacher.
+ */
+export function getTeacherMonthlyPriceInr(teacherId?: string | null): number {
+  const key = String(teacherId || '').trim().toLowerCase();
+  if (key && Object.prototype.hasOwnProperty.call(TEACHER_MONTHLY_PRICE_OVERRIDES_INR, key)) {
+    return TEACHER_MONTHLY_PRICE_OVERRIDES_INR[key];
+  }
+  return TEACHER_ACCESS_PRICE_INR;
+}
+
 export interface TeacherPaymentInput {
   paymentMethod: TeacherPaymentMethod;
+  teacherId?: string | null;
   amountInr?: number;
   qrConfirmed?: boolean;
   transactionReference?: string;
@@ -105,8 +120,8 @@ function normalizeTeacherId(teacherId?: string | null): string {
 }
 
 /**
- * Returns true if the pass grants active ₹999 monthly access at `nowMs`
- * for the specified teacher (and always requires a valid per-teacher `teacherId`).
+ * Returns true if the pass grants active monthly access at `nowMs`
+ * for the specified teacher (and always requires a valid per-teacher `teacherId` and exact teacher price).
  */
 export function isTeacherAccessActive(
   pass: TeacherAccessPass | null | undefined,
@@ -119,7 +134,8 @@ export function isTeacherAccessActive(
   if (expectedTeacherId !== undefined && expectedTeacherId !== null) {
     if (passTeacherId !== normalizeTeacherId(expectedTeacherId)) return false;
   }
-  if (pass.amountInr !== TEACHER_ACCESS_PRICE_INR) return false;
+  const requiredAmount = getTeacherMonthlyPriceInr(passTeacherId);
+  if (pass.amountInr !== requiredAmount) return false;
   if (pass.currency !== TEACHER_ACCESS_CURRENCY) return false;
   if (!Number.isFinite(pass.paidAt) || !Number.isFinite(pass.expiresAt)) return false;
   if (pass.expiresAt <= pass.paidAt) return false;
@@ -141,7 +157,7 @@ export function normalizeTeacherAccessPassList(
           typeof p === 'object' &&
           typeof p.teacherId === 'string' &&
           p.teacherId.trim().length > 0 &&
-          p.amountInr === TEACHER_ACCESS_PRICE_INR &&
+          p.amountInr === getTeacherMonthlyPriceInr(p.teacherId) &&
           p.currency === TEACHER_ACCESS_CURRENCY &&
           Number.isFinite(p.paidAt) &&
           Number.isFinite(p.expiresAt)
@@ -184,6 +200,57 @@ export function hasActiveAccessForTeacher(
   return isTeacherAccessActive(pass, nowMs, target);
 }
 
+export interface TeacherRoomAccessDecision {
+  allowed: boolean;
+  requiresPayment: boolean;
+  teacherId: string | null;
+}
+
+/**
+ * Evaluates whether a learner (or the teacher themselves) may enter or send/read
+ * chat messages in a room. Non-teacher community rooms are always allowed.
+ */
+export function evaluateTeacherRoomAccess(params: {
+  roomId?: string | null;
+  roomKind?: string | null;
+  explicitTeacherId?: string | null;
+  knownTeacherIds?: string[];
+  userId?: string | null;
+  passes: TeacherAccessPass[] | TeacherAccessPass | null | undefined;
+  nowMs?: number;
+}): TeacherRoomAccessDecision {
+  const isTeacherRoom =
+    params.roomKind === 'teacher-classroom' || isTeacherClassroomRoomId(params.roomId);
+  if (!isTeacherRoom) {
+    return { allowed: true, requiresPayment: false, teacherId: null };
+  }
+
+  const teacherId =
+    (params.explicitTeacherId && params.explicitTeacherId.trim()) ||
+    extractTeacherIdFromRoomId(params.roomId, params.knownTeacherIds || []);
+
+  if (!teacherId) {
+    return { allowed: false, requiresPayment: true, teacherId: null };
+  }
+
+  // Allow the assigned teacher to enter their own classroom without buying a learner pass
+  const cleanUserId = normalizeTeacherId(params.userId);
+  if (cleanUserId && cleanUserId === normalizeTeacherId(teacherId)) {
+    return { allowed: true, requiresPayment: false, teacherId };
+  }
+
+  const allowed = hasActiveAccessForTeacher(
+    params.passes,
+    teacherId,
+    params.nowMs ?? Date.now()
+  );
+  return {
+    allowed,
+    requiresPayment: true,
+    teacherId
+  };
+}
+
 /**
  * Computes normalized access status for a single pass.
  */
@@ -210,15 +277,16 @@ export function getTeacherAccessStatus(
     };
   }
 
+  const requiredAmount = getTeacherMonthlyPriceInr(pass.teacherId);
   const active = isTeacherAccessActive(pass, nowMs);
-  const expired = pass.amountInr === TEACHER_ACCESS_PRICE_INR && nowMs >= pass.expiresAt;
+  const expired = pass.amountInr === requiredAmount && nowMs >= pass.expiresAt;
   const remainingMs = Math.max(0, pass.expiresAt - nowMs);
   const remainingDays = active ? Math.max(1, Math.ceil(remainingMs / (1000 * 60 * 60 * 24))) : 0;
 
   return {
     hasActiveAccess: active,
     isExpired: expired,
-    amountInr: TEACHER_ACCESS_PRICE_INR,
+    amountInr: requiredAmount,
     teacherId: pass.teacherId,
     paidAt: pass.paidAt,
     expiresAt: pass.expiresAt,
@@ -240,7 +308,7 @@ export function getTeacherAccessStatusForTeacher(
     return {
       hasActiveAccess: false,
       isExpired: false,
-      amountInr: TEACHER_ACCESS_PRICE_INR,
+      amountInr: getTeacherMonthlyPriceInr(teacherId),
       teacherId: teacherId ? String(teacherId).trim() : null,
       paidAt: null,
       expiresAt: null,
@@ -267,16 +335,17 @@ export function upsertTeacherAccessPass(
 }
 
 /**
- * Strictly validates ₹999 QR-only teacher pass payment confirmation.
+ * Strictly validates QR-only teacher pass payment confirmation against that teacher's exact monthly price.
  */
 export function validateTeacherPaymentInput(
   input: TeacherPaymentInput,
   _nowMs: number = Date.now()
 ): PaymentValidationResult {
-  if (input.amountInr !== undefined && Number(input.amountInr) !== TEACHER_ACCESS_PRICE_INR) {
+  const expectedAmount = getTeacherMonthlyPriceInr(input.teacherId);
+  if (input.amountInr !== undefined && Number(input.amountInr) !== expectedAmount) {
     return {
       valid: false,
-      error: `Unlocking a teacher requires an exact payment of ₹${TEACHER_ACCESS_PRICE_INR}.`
+      error: `Unlocking this teacher requires an exact payment of ₹${expectedAmount}.`
     };
   }
 
@@ -287,7 +356,7 @@ export function validateTeacherPaymentInput(
   if (!input.qrConfirmed) {
     return {
       valid: false,
-      error: 'Please scan the QR code and confirm your ₹999 payment to continue.'
+      error: `Please scan the QR code and confirm your ₹${expectedAmount} payment to continue.`
     };
   }
 
@@ -301,12 +370,12 @@ export function validateTeacherPaymentInput(
 
   return {
     valid: true,
-    paymentSummary: ref ? `QR Payment · Ref ${ref}` : `QR Payment · ₹${TEACHER_ACCESS_PRICE_INR}`
+    paymentSummary: ref ? `QR Payment · Ref ${ref}` : `QR Payment · ₹${expectedAmount}`
   };
 }
 
 /**
- * Constructs a server/client TeacherAccessPass enforcing ₹999 and 1-month validity from `paidAt`
+ * Constructs a server/client TeacherAccessPass enforcing that teacher's exact monthly price and 1-month validity from `paidAt`
  * scoped strictly to one single teacher (`teacherId`).
  */
 export function createTeacherAccessPass(params: {
@@ -335,7 +404,7 @@ export function createTeacherAccessPass(params: {
     teacherName: params.teacherName?.trim() || undefined,
     userName: params.userName?.trim() || undefined,
     userEmail: params.userEmail?.trim().toLowerCase() || undefined,
-    amountInr: TEACHER_ACCESS_PRICE_INR,
+    amountInr: getTeacherMonthlyPriceInr(cleanTeacherId),
     currency: TEACHER_ACCESS_CURRENCY,
     paymentMethod: params.paymentMethod,
     paymentSummary: params.paymentSummary,

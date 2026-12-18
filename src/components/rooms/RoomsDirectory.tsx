@@ -32,10 +32,13 @@ import {
   findRoomByCode,
   generateUniqueRoomCode,
   normalizeRoomJoinInput,
-  resolveRoomDirectoryLanguageFilter,
   resolveRoomFromId
 } from '../../services/roomSessionUtils';
-import { BRAND_IMAGES } from '../../utils/brandAssets';
+import { BRAND_IMAGES, resolveCountryMonumentAsset } from '../../utils/brandAssets';
+import {
+  formatWelcomeGreetingLine,
+  selectAndPersistWelcomeQuote
+} from '../../services/welcomeQuoteService';
 
 interface RoomsDirectoryProps {
   rooms: LanguageRoom[];
@@ -60,6 +63,19 @@ interface RoomsDirectoryProps {
 
 const STUDY_HUB_HERO_IMAGE = BRAND_IMAGES.studyHubHero;
 
+let sessionWelcomeQuote: string | null = null;
+let sessionWelcomeUserId: string | null = null;
+
+function getSessionWelcomeQuote(userId?: string | null): string {
+  const normalizedUserId = userId || 'default';
+  if (!sessionWelcomeQuote || sessionWelcomeUserId !== normalizedUserId) {
+    const storage = typeof window !== 'undefined' ? window.localStorage : null;
+    sessionWelcomeQuote = selectAndPersistWelcomeQuote(storage).quote;
+    sessionWelcomeUserId = normalizedUserId;
+  }
+  return sessionWelcomeQuote;
+}
+
 export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
   rooms,
   selectedLanguage,
@@ -78,9 +94,7 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
 }) => {
   const uiLang = userProfile.nativeLanguage;
   const [searchTerm, setSearchTerm] = useState(externalSearchQuery || '');
-  const [filterLanguage, setFilterLanguage] = useState<string>(() =>
-    resolveRoomDirectoryLanguageFilter(selectedLanguage)
-  );
+  const [filterLanguage, setFilterLanguage] = useState<string>('all');
   const [filterLevel, setFilterLevel] = useState<string>('all');
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [joinRoomCode, setJoinRoomCode] = useState('');
@@ -88,11 +102,18 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
   const [heroImgError, setHeroImgError] = useState(false);
   const [failedRoomPhotos, setFailedRoomPhotos] = useState<Record<string, boolean>>({});
   const [isJoiningByCode, setIsJoiningByCode] = useState(false);
+  const countryMonument = resolveCountryMonumentAsset(userProfile.country);
+  const [welcomeQuote, setWelcomeQuote] = useState<string>(() =>
+    getSessionWelcomeQuote(userProfile.id)
+  );
 
-  // Sync rooms filter whenever the header target language selection changes
   useEffect(() => {
-    setFilterLanguage(resolveRoomDirectoryLanguageFilter(selectedLanguage));
-  }, [selectedLanguage.code, selectedLanguage.name]);
+    setWelcomeQuote(getSessionWelcomeQuote(userProfile.id));
+  }, [userProfile.id]);
+
+  useEffect(() => {
+    setHeroImgError(false);
+  }, [countryMonument.imageUrl]);
 
   // Sync external header search into directory search
   useEffect(() => {
@@ -297,30 +318,33 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
         initial={{ opacity: 0, y: 10 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.25 }}
-        className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-[#293342] bg-[#10151D] min-h-[248px] flex items-end shadow-sm dark:shadow-[0_12px_32px_-16px_rgba(0,0,0,0.7)]"
+        className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-[#293342] bg-[#10151D] shadow-sm dark:shadow-[0_12px_32px_-16px_rgba(0,0,0,0.7)]"
       >
         {!heroImgError ? (
           <img
-            src={STUDY_HUB_HERO_IMAGE}
-            alt="International landmarks cultural exchange skyline"
+            src={countryMonument.imageUrl}
+            alt={countryMonument.alt}
             referrerPolicy="no-referrer"
             onError={() => setHeroImgError(true)}
-            className="absolute inset-0 w-full h-full object-cover opacity-80"
+            className="block w-full h-auto"
           />
         ) : (
-          <div className="absolute inset-0 bg-[#161D27]" />
+          <div className="w-full h-[248px] bg-[#161D27]" />
         )}
 
-        {/* Measured Dark Navy Scrim for High Text Legibility */}
-        <div className="absolute inset-0 bg-gradient-to-r from-[#0D1117]/95 via-[#0D1117]/75 to-[#0D1117]/35" />
+        {/* Measured Bottom Scrim for High Text Legibility without Obscuring Monuments */}
+        <div className="hidden md:block pointer-events-none absolute inset-0 bg-gradient-to-t from-[#0D1117]/85 via-[#0D1117]/25 to-transparent" />
 
-        <div className="relative z-10 p-6 sm:p-8 w-full flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6">
+        <div className="relative md:absolute md:inset-x-0 md:bottom-0 z-10 p-4 sm:p-6 lg:p-7 w-full bg-[#10151D] md:bg-transparent flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4">
           <div className="max-w-2xl space-y-2">
             <h1
-              className="text-2xl sm:text-3xl font-bold text-[#F0F2F5] tracking-tight"
+              className="text-xl sm:text-2xl lg:text-3xl font-bold text-[#F0F2F5] tracking-tight leading-snug"
               style={{ textWrap: 'balance' }}
             >
-              Welcome back, ARYAN - Live Language Rooms, Verified Random Calls &amp; AI Coaching
+              <span className="block">{formatWelcomeGreetingLine(userProfile.name)}</span>
+              <span className="block text-base sm:text-xl lg:text-2xl font-semibold text-[#E2E8F0] mt-1">
+                {welcomeQuote}
+              </span>
             </h1>
           </div>
 
