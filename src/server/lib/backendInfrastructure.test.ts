@@ -18,10 +18,21 @@ import {
   resolveAuthoritativeTeacherPlan,
   verifyPaymentWebhook,
 } from './payments.ts';
-import { buildAiCacheKey, isTransientAiError } from './aiGateway.ts';
-import { buildIceServersConfig, RealtimeBroker } from './realtimeBroker.ts';
+import {
+  AiGatewayService,
+  buildAiCacheKey,
+  estimateAiCostMicroUsd,
+  isTransientAiError,
+} from './aiGateway.ts';
+import {
+  buildEphemeralTurnCredentials,
+  buildIceServersConfig,
+  RealtimeBroker,
+} from './realtimeBroker.ts';
 import { RedisService } from './redis.ts';
+import { formatPrometheusMetrics } from './telemetry.ts';
 import { loadRuntimeConfig } from '../config/env.ts';
+import { ServerAuthManager } from '../../services/serverAuthStore.ts';
 
 test('sanitizePlainText removes control bytes and trims safely', () => {
   assert.equal(sanitizePlainText('  hello\u0000world\u0007  ', 20), 'helloworld');
@@ -123,4 +134,104 @@ test('realtimeBroker deduplicates messages and enforces socket rate limit with m
   const ice = buildIceServersConfig(cfg);
   assert.ok(ice.iceServers.length >= 1);
   await redis.close();
+});
+
+test('RedisService fails closed in production when REDIS_URL is missing', async () => {
+  const redis = new RedisService(undefined, { requireInProduction: true });
+  const status = redis.getStatus();
+  assert.equal(status.mode, 'unavailable-required');
+  assert.equal(status.healthy, false);
+  assert.equal(status.requiredInProduction, true);
+  assert.equal(status.lastErrorCode, 'REDIS_URL_MISSING');
+  await redis.close();
+});
+
+test('buildEphemeralTurnCredentials generates valid coturn HMAC-SHA1 credentials', () => {
+  const secret = 'coturn-test-shared-secret';
+  const creds = buildEphemeralTurnCredentials({
+    sharedSecret: secret,
+    userId: 'usr_alice!@#',
+    ttlSeconds: 1800,
+    nowSeconds: 1_700_000_000,
+  });
+  assert.equal(creds.expiresAtSeconds, 1_700_001_800);
+  assert.equal(creds.username, '1700001800:usr_alice');
+  const expected = crypto.createHmac('sha1', secret).update(creds.username).digest('base64');
+  assert.equal(creds.credential, expected);
+
+  const cfg = {
+    ...loadRuntimeConfig(),
+    turnUrls: ['turn:turn.example.com:3478?transport=udp'],
+    turnSharedSecret: secret,
+    turnCredentialTtlSeconds: 1800,
+  };
+  const ice = buildIceServersConfig(cfg, 'usr_alice');
+  assert.equal(ice.turnConfigured, true);
+  assert.equal(ice.turnMode, 'ephemeral-hmac');
+  assert.equal(ice.iceServers.length, 2);
+});
+
+test('estimateAiCostMicroUsd and daily AI budget enforce user and global ceilings', async () => {
+  assert.equal(estimateAiCostMicroUsd(1000, 1000, 150), 300);
+  const redis = new RedisService(undefined);
+  const gateway = new AiGatewayService(redis, 60, {
+    userDailyLimit: 2,
+    globalDailyLimit: 3,
+    estimatedMicroUsdPer1kChars: 150,
+  });
+
+  const u1a = await gateway.checkAndConsumeDailyBudget('userA');
+  const u1b = await gateway.checkAndConsumeDailyBudget('userA');
+  const u1c = await gateway.checkAndConsumeDailyBudget('userA');
+  assert.equal(u1a.allowed, true);
+  assert.equal(u1b.allowed, true);
+  assert.equal(u1c.allowed, false);
+  assert.equal(u1c.reason, 'user_daily_limit');
+
+  const u2 = await gateway.checkAndConsumeDailyBudget('userB');
+  assert.equal(u2.allowed, false);
+  assert.equal(u2.reason, 'global_daily_limit');
+  await redis.close();
+});
+
+test('formatPrometheusMetrics outputs valid Prometheus exposition text', () => {
+  const output = formatPrometheusMetrics({
+    connectedSockets: 4,
+    activeRooms: 2,
+    activeUsers: 7,
+    dbPoolTotal: 3,
+    dbPoolIdle: 2,
+    dbPoolWaiting: 0,
+    dbSlowQueries: 1,
+    dbQueriesTotal: 42,
+    redisHealthy: false,
+    jobsEnqueued: 5,
+    jobsCompleted: 4,
+    jobsFailed: 1,
+  });
+  assert.ok(output.includes('lernwelt_ws_connected_sockets 4'));
+  assert.ok(output.includes('lernwelt_db_slow_queries_total 1'));
+  assert.ok(output.includes('lernwelt_redis_healthy 0'));
+  assert.ok(output.includes('lernwelt_jobs_failed_total 1'));
+});
+
+test('ServerAuthManager refuses demo seeding and hardcoded password in production', () => {
+  const prevEnv = process.env.NODE_ENV;
+  const prevDemoPass = process.env.DEMO_ACCOUNT_PASSWORD;
+  process.env.NODE_ENV = 'production';
+  process.env.DEMO_ACCOUNT_PASSWORD = 'TempDevPassword123!';
+  try {
+    const auth = new ServerAuthManager({ persistFilePath: null, seedDemoAccount: true });
+    assert.equal(auth.getAccountByEmail('alex.rivera@lernwelt.io'), null);
+    const login = auth.loginDirectly({
+      email: 'alex.rivera@lernwelt.io',
+      password: 'TempDevPassword123!',
+    });
+    assert.equal(login.ok, false);
+  } finally {
+    if (prevEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevEnv;
+    if (prevDemoPass === undefined) delete process.env.DEMO_ACCOUNT_PASSWORD;
+    else process.env.DEMO_ACCOUNT_PASSWORD = prevDemoPass;
+  }
 });

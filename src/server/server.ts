@@ -5,6 +5,7 @@ import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
 import net from 'node:net';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { analyzeTextWithRules } from '../services/aiService';
@@ -80,6 +81,15 @@ import {
 } from '../db/index.ts';
 import { classifyDbError } from '../db/errors.ts';
 import {
+  consumeOtpChallengeInDb,
+  createSharedSessionInDb,
+  getStoredFileById,
+  insertStoredFileInDb,
+  lookupSharedSessionInDb,
+  markStoredFileDeleted,
+  revokeSharedSessionInDb
+} from '../db/authPersistence.ts';
+import {
   appendDrillHistoryInDb,
   createModerationReportInDb,
   createNotificationInDb,
@@ -108,11 +118,22 @@ import {
   createCorsMiddleware,
   createRateLimiter,
   createSecurityHeadersMiddleware,
+  extractClientIp,
   sanitizePlainText
 } from './lib/security.ts';
-import { ObjectStorageService } from './lib/storage.ts';
+import {
+  ObjectStorageService,
+  generateSafeObjectKey,
+  validateAvatarDataUri
+} from './lib/storage.ts';
 import { AiGatewayService } from './lib/aiGateway.ts';
 import { RealtimeBroker, buildIceServersConfig } from './lib/realtimeBroker.ts';
+import { BackgroundJobQueue } from './lib/jobQueue.ts';
+import {
+  formatPrometheusMetrics,
+  metricsCollectionMiddleware,
+  reportCloudError
+} from './lib/telemetry.ts';
 import {
   derivePaymentIdempotencyKey,
   resolveAuthoritativeTeacherPlan,
@@ -168,25 +189,36 @@ async function determinePort(): Promise<number> {
   });
 }
 
-// Core scalable backend services (gracefully degrade when optional env vars are unset)
-const redisService = new RedisService(runtimeConfig.redisUrl);
+// Core scalable backend services
+const redisService = new RedisService(runtimeConfig.redisUrl, {
+  requireInProduction: runtimeConfig.requireRedisInProduction
+});
 const objectStorage = new ObjectStorageService({
   bucket: runtimeConfig.gcsBucket,
   publicBaseUrl: runtimeConfig.gcsPublicBaseUrl
 });
-const aiGateway = new AiGatewayService(redisService, runtimeConfig.ai.cacheTtlSeconds);
+const aiGateway = new AiGatewayService(redisService, runtimeConfig.ai.cacheTtlSeconds, {
+  userDailyLimit: runtimeConfig.ai.userDailyLimit,
+  globalDailyLimit: runtimeConfig.ai.globalDailyLimit,
+  estimatedMicroUsdPer1kChars: runtimeConfig.ai.estimatedMicroUsdPer1kChars
+});
 const realtimeBroker = new RealtimeBroker(redisService, runtimeConfig.instanceId);
+const jobQueue = new BackgroundJobQueue({
+  redisUrl: runtimeConfig.redisUrl,
+  enableWorker: true
+});
 
-// Cloud Run reverse-proxy awareness + tracing + security headers + explicit CORS
+// Cloud Run reverse-proxy awareness + tracing + metrics + security headers + explicit CORS
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 app.use(requestTracingMiddleware);
+app.use(metricsCollectionMiddleware);
 app.use(createSecurityHeadersMiddleware(runtimeConfig.isProduction));
 app.use(createCorsMiddleware(runtimeConfig.corsAllowedOrigins, runtimeConfig.isProduction));
 
 // Route-scoped body limits: 15mb only for photo/audio upload endpoints; 1mb default everywhere else
 app.use(
-  ['/api/auth/update-profile', '/api/ai/pronunciation'],
+  ['/api/auth/update-profile', '/api/ai/pronunciation', '/api/storage/upload'],
   express.json({ limit: '15mb' })
 );
 // Raw body capture strictly for payment webhook HMAC verification
@@ -196,7 +228,7 @@ app.use(
 );
 app.use(express.json({ limit: '1mb' }));
 
-// Distributed-ready rate limiters (Redis-backed with automatic in-memory fallback)
+// Distributed-ready rate limiters (Redis-backed with automatic in-memory fallback in dev)
 app.use(
   '/api',
   createRateLimiter({
@@ -226,6 +258,28 @@ app.use(
     message: 'AI rate limit reached for this minute. Please pause briefly before sending another request.'
   })
 );
+// Daily per-user and global Gemini API cost protection ceiling
+app.use('/api/ai', async (req: Request, res: Response, next) => {
+  try {
+    const authHeader = extractBearerToken(req);
+    const subjectKey =
+      (req as AuthRequest).user?.uid ||
+      (authHeader ? `tok:${authHeader.slice(0, 16)}` : `ip:${extractClientIp(req)}`);
+    const budget = await aiGateway.checkAndConsumeDailyBudget(subjectKey);
+    if (!budget.allowed) {
+      return res.status(429).json({
+        error:
+          budget.reason === 'global_daily_limit'
+            ? 'Daily AI capacity reached. Please try again tomorrow.'
+            : 'You have reached your daily AI request limit. Please try again tomorrow.',
+        code: budget.reason
+      });
+    }
+  } catch {
+    // Allow request through if budget counter transiently errors
+  }
+  return next();
+});
 app.use(
   '/api/teachers/access/pay',
   createRateLimiter({
@@ -237,10 +291,12 @@ app.use(
   })
 );
 
-// Persistent 2-step Verified Auth Store & Server-Authoritative Verified Random Matchmaker
+// Persistent Verified Auth Store (disables local JSON file & demo account seeding in production)
 const serverAuth = new ServerAuthManager({
-  persistFilePath: path.resolve(process.cwd(), '.data', 'verified-accounts.json'),
-  seedDemoAccount: true
+  persistFilePath: runtimeConfig.isProduction
+    ? null
+    : path.resolve(process.cwd(), '.data', 'verified-accounts.json'),
+  seedDemoAccount: runtimeConfig.enableDemoAccounts
 });
 const verifiedMatchmaker = new VerifiedRandomMatchmaker();
 
@@ -754,6 +810,13 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     }
 
     syncVerifiedAccountToCloudSql(result.verifiedAccount);
+    if (result.verifiedAccount.sessionToken) {
+      void createSharedSessionInDb({
+        rawToken: result.verifiedAccount.sessionToken,
+        userId: result.verifiedAccount.userId,
+        email: result.verifiedAccount.email
+      }).catch(() => {});
+    }
 
     return res.json({
       ok: true,
@@ -814,6 +877,14 @@ app.post('/api/auth/register', async (req: Request, res: Response) => {
       timezone: result.verifiedAccount.timezone
     }).catch(() => {});
 
+    if (result.verifiedAccount.sessionToken) {
+      void createSharedSessionInDb({
+        rawToken: result.verifiedAccount.sessionToken,
+        userId: result.verifiedAccount.userId,
+        email: result.verifiedAccount.email
+      }).catch(() => {});
+    }
+
     return res.json({
       ok: true,
       verifiedAccount: result.verifiedAccount
@@ -867,6 +938,13 @@ app.post('/api/auth/google-auth', async (req: Request, res: Response) => {
     }
 
     syncVerifiedAccountToCloudSql(result.verifiedAccount);
+    if (result.verifiedAccount.sessionToken) {
+      void createSharedSessionInDb({
+        rawToken: result.verifiedAccount.sessionToken,
+        userId: result.verifiedAccount.userId,
+        email: result.verifiedAccount.email
+      }).catch(() => {});
+    }
 
     return res.json({
       ok: true,
@@ -1020,21 +1098,38 @@ app.post('/api/auth/stats', async (req: Request, res: Response) => {
   }
 });
 
-// Session-authenticated listing of all Learner IDs linked to the signed-in session's email
-app.get('/api/auth/linked-ids', (req: Request, res: Response) => {
+// Session-authenticated listing of all Learner IDs linked to the signed-in session's email (shared PG fallback)
+app.get('/api/auth/linked-ids', async (req: Request, res: Response) => {
   const token = extractBearerToken(req);
   if (!token) {
     return res.status(401).json({ error: 'Missing Authorization Bearer session token.' });
   }
   const result = serverAuth.getLinkedProfilesForSession(token);
-  if (!result.ok || !result.profiles) {
-    return res.status(result.status || 401).json({ error: result.error || 'Session invalid.' });
+  if (result.ok && result.profiles) {
+    return res.json({ ok: true, profiles: result.profiles });
   }
-  return res.json({ ok: true, profiles: result.profiles });
+  // Cross-instance fallback via PostgreSQL shared session table
+  const dbSession = await lookupSharedSessionInDb(token).catch(() => null);
+  if (dbSession) {
+    const dbRows = await getUserProfilesFromDbByEmail(dbSession.email);
+    const profiles = dbRows.map((row) => ({
+      userId: row.uid,
+      verifiedId: `LW-ID-${row.uid.slice(-6).toUpperCase()}`,
+      email: row.email,
+      name: row.displayName || row.email.split('@')[0],
+      nativeLanguage: row.nativeLanguage || 'English',
+      targetLanguageCode: row.targetLanguageCode || 'de',
+      level: row.cefrLevel || 'B1',
+      createdAt: row.createdAt ? new Date(row.createdAt).getTime() : Date.now(),
+      lastVerifiedAt: row.updatedAt ? new Date(row.updatedAt).getTime() : null
+    }));
+    return res.json({ ok: true, profiles });
+  }
+  return res.status(result.status || 401).json({ error: result.error || 'Session invalid.' });
 });
 
-// Session-authenticated instant switching between Learner IDs on the same email
-app.post('/api/auth/switch-profile', (req: Request, res: Response) => {
+// Session-authenticated instant switching between Learner IDs on the same email (shared PG fallback)
+app.post('/api/auth/switch-profile', async (req: Request, res: Response) => {
   const token = extractBearerToken(req);
   if (!token) {
     return res.status(401).json({ error: 'Missing Authorization Bearer session token.' });
@@ -1045,13 +1140,67 @@ app.post('/api/auth/switch-profile', (req: Request, res: Response) => {
   }
   const result = serverAuth.switchProfileWithSession(token, targetUserId);
   if (!result.ok || !result.verifiedAccount) {
-    return res.status(result.status || 403).json({ error: result.error || 'Cannot switch Learner ID.' });
+    const dbSession = await lookupSharedSessionInDb(token).catch(() => null);
+    if (!dbSession) {
+      return res.status(result.status || 403).json({ error: result.error || 'Cannot switch Learner ID.' });
+    }
+    const targetRow = await getUserProfileFromDbByUid(targetUserId);
+    if (!targetRow || targetRow.email.toLowerCase() !== dbSession.email.toLowerCase()) {
+      return res.status(403).json({ error: 'Cannot switch Learner ID.' });
+    }
+    const hydrated = serverAuth.hydrateAccountFromDbRow(targetRow);
+    if (!hydrated) {
+      return res.status(404).json({ error: 'Target Learner ID could not be loaded.' });
+    }
+    const newToken = `sess_${crypto.randomBytes(24).toString('base64url')}`;
+    await createSharedSessionInDb({
+      rawToken: newToken,
+      userId: hydrated.userId,
+      email: hydrated.email
+    }).catch(() => {});
+    return res.json({
+      ok: true,
+      verifiedAccount: {
+        userId: hydrated.userId,
+        email: hydrated.email,
+        name: hydrated.name,
+        nativeLanguage: hydrated.nativeLanguage,
+        bio: hydrated.bio,
+        country: hydrated.country,
+        timezone: hydrated.timezone,
+        avatarUrl: hydrated.avatarUrl,
+        verifiedId: hydrated.verifiedId,
+        isVerified: true,
+        targetLanguageCode: hydrated.targetLanguageCode,
+        level: hydrated.level,
+        targetLanguages: hydrated.targetLanguages,
+        learningStats: hydrated.learningStats,
+        verifiedAt: Date.now(),
+        sessionToken: newToken
+      }
+    });
   }
   syncVerifiedAccountToCloudSql(result.verifiedAccount);
+  if (result.verifiedAccount.sessionToken) {
+    void createSharedSessionInDb({
+      rawToken: result.verifiedAccount.sessionToken,
+      userId: result.verifiedAccount.userId,
+      email: result.verifiedAccount.email
+    }).catch(() => {});
+  }
   return res.json({
     ok: true,
     verifiedAccount: result.verifiedAccount
   });
+});
+
+// Explicit session logout revokes the shared PostgreSQL session token across all instances
+app.post('/api/auth/logout', async (req: Request, res: Response) => {
+  const token = extractBearerToken(req);
+  if (token) {
+    await revokeSharedSessionInDb(token).catch(() => {});
+  }
+  return res.json({ ok: true });
 });
 
 // Backward-compatible endpoints that direct-authenticate without OTP
@@ -1168,10 +1317,28 @@ app.post('/api/auth/dispatch-challenge-gmail', (req: Request, res: Response) => 
   return res.json({ ok: true, message: 'OTP verification is no longer required.' });
 });
 
-app.post('/api/auth/verify-otp', (req: Request, res: Response) => {
+app.post('/api/auth/verify-otp', async (req: Request, res: Response) => {
   const { challengeId = '', email = '', otp = '' } = req.body || {};
+  // Check shared expiring PostgreSQL OTP store first (cross-instance safe)
+  const dbOutcome = await consumeOtpChallengeInDb({
+    challengeId: String(challengeId || ''),
+    email: String(email || ''),
+    otpCode: String(otp || '')
+  }).catch(() => ({ status: 'missing' as const }));
+  if (dbOutcome.status === 'expired' || dbOutcome.status === 'locked') {
+    return res.status(400).json({
+      error: dbOutcome.status === 'locked' ? 'Too many incorrect OTP attempts.' : 'OTP challenge has expired.'
+    });
+  }
   const step2 = serverAuth.verifyEmailOtp({ challengeId, email, otp });
   if (step2.ok && step2.verifiedAccount) {
+    if (step2.verifiedAccount.sessionToken) {
+      void createSharedSessionInDb({
+        rawToken: step2.verifiedAccount.sessionToken,
+        userId: step2.verifiedAccount.userId,
+        email: step2.verifiedAccount.email
+      }).catch(() => {});
+    }
     return res.json({ ok: true, verifiedAccount: step2.verifiedAccount });
   }
   return res.status(step2.status || 400).json({ error: step2.error || 'Verification failed.' });
@@ -1682,6 +1849,7 @@ const MAX_SERVER_DRILL_HISTORY = 350;
 const serverDrillHistoryByLang = new Map<string, string[]>();
 
 function loadServerDrillHistory(): void {
+  if (runtimeConfig.isProduction) return;
   try {
     if (fs.existsSync(DRILL_HISTORY_PATH)) {
       const raw = fs.readFileSync(DRILL_HISTORY_PATH, 'utf8');
@@ -1701,6 +1869,7 @@ function loadServerDrillHistory(): void {
 }
 
 function saveServerDrillHistory(): void {
+  if (runtimeConfig.isProduction) return;
   try {
     const dir = path.dirname(DRILL_HISTORY_PATH);
     if (!fs.existsSync(dir)) {
@@ -2115,6 +2284,7 @@ const TEACHER_APPLICATIONS_PERSIST_PATH = path.resolve(process.cwd(), '.data', '
 const teacherApplications = new Map<string, TeacherApplicationRecord>();
 
 function loadPersistedTeacherApplications() {
+  if (runtimeConfig.isProduction) return;
   try {
     if (!fs.existsSync(TEACHER_APPLICATIONS_PERSIST_PATH)) return;
     const raw = fs.readFileSync(TEACHER_APPLICATIONS_PERSIST_PATH, 'utf-8');
@@ -2132,6 +2302,7 @@ function loadPersistedTeacherApplications() {
 }
 
 function savePersistedTeacherApplications() {
+  if (runtimeConfig.isProduction) return;
   try {
     fs.mkdirSync(path.dirname(TEACHER_APPLICATIONS_PERSIST_PATH), { recursive: true });
     const items = Array.from(teacherApplications.values()).sort((a, b) => (b.submittedAt || 0) - (a.submittedAt || 0));
@@ -2248,6 +2419,7 @@ async function dispatchTeacherApplicationEmail(params: {
 }
 
 function loadPersistedTeacherPasses() {
+  if (runtimeConfig.isProduction) return;
   try {
     if (!fs.existsSync(TEACHER_ACCESS_PERSIST_PATH)) return;
     const raw = fs.readFileSync(TEACHER_ACCESS_PERSIST_PATH, 'utf-8');
@@ -2267,6 +2439,7 @@ function loadPersistedTeacherPasses() {
 }
 
 function savePersistedTeacherPasses() {
+  if (runtimeConfig.isProduction) return;
   try {
     fs.mkdirSync(path.dirname(TEACHER_ACCESS_PERSIST_PATH), { recursive: true });
     const flattened: TeacherAccessPass[] = [];
@@ -2357,6 +2530,7 @@ function queueSignal(targetId: string, signal: any) {
   q.push(signal);
   if (q.length > 80) q.shift();
   signalQueues.set(targetId, q);
+  void realtimeBroker.pushSharedSignal(targetId, signal).catch(() => {});
 }
 
 function deliverLocalToTargetPeer(targetId: string, payload: any, excludeWs?: WebSocket): boolean {
@@ -2474,6 +2648,7 @@ app.post('/api/presence/register', (req: Request, res: Response) => {
   };
 
   activeUsers.set(user.id, updatedUser);
+  void realtimeBroker.setSharedPresence(updatedUser.id, updatedUser as unknown as Record<string, unknown>).catch(() => {});
   void upsertUserPresenceInDb({
     userId: updatedUser.id,
     displayName: updatedUser.name,
@@ -2488,20 +2663,34 @@ app.post('/api/presence/register', (req: Request, res: Response) => {
   return res.json({ success: true, user: updatedUser });
 });
 
-// 6. GET /api/presence/users - Get online partners across devices
-app.get('/api/presence/users', (_req: Request, res: Response) => {
+// 6. GET /api/presence/users - Get online partners across devices & instances (Redis-backed when configured)
+app.get('/api/presence/users', async (_req: Request, res: Response) => {
   const now = Date.now();
-  const online: ActiveUser[] = [];
+  const byId = new Map<string, ActiveUser>();
 
   activeUsers.forEach((u, id) => {
     if (now - u.lastSeen < 120000) {
-      online.push(u);
+      byId.set(id, u);
     } else {
       activeUsers.delete(id);
     }
   });
 
-  return res.json({ users: online });
+  try {
+    const shared = await realtimeBroker.listSharedOnlinePresence(120000);
+    for (const item of shared) {
+      const id = String(item.id || '');
+      if (!id) continue;
+      const prev = byId.get(id);
+      if (!prev || Number(item.lastSeen || 0) >= prev.lastSeen) {
+        byId.set(id, item as unknown as ActiveUser);
+      }
+    }
+  } catch {
+    // Fallback to local snapshot cleanly
+  }
+
+  return res.json({ users: Array.from(byId.values()) });
 });
 
 /**
@@ -3136,12 +3325,19 @@ app.post('/api/webrtc/signal', (req: Request, res: Response) => {
   return res.json({ success: true });
 });
 
-// 10. GET /api/webrtc/poll/:roomId/:peerId - HTTP polling for queued signals
-app.get('/api/webrtc/poll/:roomId/:peerId', (req: Request, res: Response) => {
+// 10. GET /api/webrtc/poll/:roomId/:peerId - HTTP polling for queued signals (cross-instance via Redis)
+app.get('/api/webrtc/poll/:roomId/:peerId', async (req: Request, res: Response) => {
   const { peerId } = req.params;
-  const queued = signalQueues.get(peerId) || [];
+  const localQueued = signalQueues.get(peerId) || [];
   signalQueues.set(peerId, []);
-  return res.json({ signals: queued });
+  const sharedQueued = await realtimeBroker.drainSharedSignals(peerId).catch(() => []);
+  const merged = [...localQueued];
+  for (const sig of sharedQueued) {
+    if (!merged.some((m) => JSON.stringify(m) === JSON.stringify(sig))) {
+      merged.push(sig);
+    }
+  }
+  return res.json({ signals: merged });
 });
 
 /**
@@ -3832,7 +4028,8 @@ async function startServer() {
     const dbCheck = await checkDatabaseReadiness(2500);
     const redisStatus = redisService.getStatus();
     const poolMetrics = getPoolMetrics();
-    const ready = dbCheck.ok || !poolMetrics.configured;
+    const dbOk = dbCheck.ok || !poolMetrics.configured;
+    const ready = dbOk && redisStatus.healthy;
     return res.status(ready ? 200 : 503).json({
       ok: ready,
       status: ready ? 'ready' : 'degraded',
@@ -3844,6 +4041,7 @@ async function startServer() {
         ...(dbCheck.error ? { error: dbCheck.error } : {})
       },
       redis: redisStatus,
+      jobs: jobQueue.getStatus(),
       storage: {
         configured: objectStorage.isConfigured(),
         provider: objectStorage.isConfigured() ? 'gcs' : 'local-inline-fallback'
@@ -3859,9 +4057,45 @@ async function startServer() {
     });
   });
 
-  // WebRTC ICE/TURN server discovery
-  app.get('/api/webrtc/ice-servers', (_req: Request, res: Response) => {
-    return res.json(buildIceServersConfig(runtimeConfig));
+  // Prometheus / Google Cloud Managed Service for Prometheus metrics endpoint
+  app.get('/api/metrics', (req: Request, res: Response) => {
+    const expectedToken = runtimeConfig.metricsToken;
+    if (expectedToken || runtimeConfig.isProduction) {
+      const provided = extractBearerToken(req);
+      if (!expectedToken || !provided) {
+        return res.status(401).json({ error: 'Metrics authentication required.' });
+      }
+      const a = Buffer.from(provided, 'utf8');
+      const b = Buffer.from(expectedToken, 'utf8');
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return res.status(403).json({ error: 'Invalid metrics token.' });
+      }
+    }
+    const pool = getPoolMetrics();
+    const jobs = jobQueue.getStatus();
+    const body = formatPrometheusMetrics({
+      connectedSockets: wss.clients.size,
+      activeRooms: roomSockets.size,
+      activeUsers: activeUsers.size,
+      dbPoolTotal: pool.totalCount,
+      dbPoolIdle: pool.idleCount,
+      dbPoolWaiting: pool.waitingCount,
+      dbSlowQueries: pool.slowQueriesCount,
+      dbQueriesTotal: pool.totalQueriesExecuted,
+      redisHealthy: redisService.getStatus().healthy,
+      jobsEnqueued: jobs.enqueued,
+      jobsCompleted: jobs.completed,
+      jobsFailed: jobs.failed
+    });
+    res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).send(body);
+  });
+
+  // WebRTC ICE/TURN server discovery (ephemeral HMAC-SHA1 credentials when TURN_SHARED_SECRET is set)
+  app.get('/api/webrtc/ice-servers', (req: Request, res: Response) => {
+    const userId = typeof req.query.userId === 'string' ? req.query.userId.trim() : undefined;
+    return res.json(buildIceServersConfig(runtimeConfig, userId));
   });
 
   // Subscriptions & payment plans (provider-independent)
@@ -3979,8 +4213,151 @@ async function startServer() {
     return res.json(objectStorage.getUploadPolicy({ folder, ownerId, mimeType }));
   });
 
+  // Signed GCS upload URL for direct browser-to-bucket uploads (requires authenticated session)
+  app.post('/api/storage/signed-upload-url', requireAuth, async (req: AuthRequest, res: Response) => {
+    if (!objectStorage.isConfigured()) {
+      return res.status(503).json({
+        error: 'Google Cloud Storage is not configured. Set GCS_BUCKET and IAM signing permissions.'
+      });
+    }
+    const ownerId = req.user?.uid;
+    if (!ownerId) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const mimeType = sanitizePlainText(req.body?.mimeType || 'image/jpeg', 64).toLowerCase();
+    const folderRaw = String(req.body?.folder || 'avatars');
+    const folder =
+      folderRaw === 'attachments' || folderRaw === 'teacher-docs' ? folderRaw : 'avatars';
+    const visibility = req.body?.visibility === 'public' ? 'public' : 'private';
+    try {
+      const objectKey = generateSafeObjectKey({ folder, ownerId, mimeType });
+      const signedUploadUrl = await objectStorage.createSignedUploadUrl({
+        objectKey,
+        mimeType,
+        expiresInSeconds: 900
+      });
+      const fileId = `fil_${crypto.randomBytes(10).toString('hex')}`;
+      await insertStoredFileInDb({
+        id: fileId,
+        ownerUserId: ownerId,
+        bucket: objectStorage.getBucketName()!,
+        objectKey,
+        folder,
+        mimeType,
+        sizeBytes: Number(req.body?.sizeBytes) || 0,
+        visibility
+      });
+      return res.status(201).json({ fileId, objectKey, signedUploadUrl, expiresInSeconds: 900 });
+    } catch (err) {
+      reportCloudError({ err, context: { route: '/api/storage/signed-upload-url' } });
+      return res.status(502).json({ error: 'Unable to create signed upload URL.' });
+    }
+  });
+
+  // Direct authenticated upload to GCS with magic-byte verification
+  app.post('/api/storage/upload', requireAuth, async (req: AuthRequest, res: Response) => {
+    if (!objectStorage.isConfigured()) {
+      return res.status(503).json({
+        error: 'Google Cloud Storage is not configured. Set GCS_BUCKET and Cloud Run IAM roles.'
+      });
+    }
+    const ownerId = req.user?.uid;
+    if (!ownerId) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+    const dataUri = typeof req.body?.dataUri === 'string' ? req.body.dataUri : '';
+    const validation = validateAvatarDataUri(dataUri);
+    if (!validation.valid || !validation.buffer || !validation.mimeType) {
+      return res.status(400).json({ error: validation.error || 'Invalid image payload.' });
+    }
+    const folderRaw = String(req.body?.folder || 'avatars');
+    const folder =
+      folderRaw === 'attachments' || folderRaw === 'teacher-docs' ? folderRaw : 'avatars';
+    const visibility = req.body?.visibility === 'public' ? 'public' : 'private';
+    try {
+      const objectKey = generateSafeObjectKey({
+        folder,
+        ownerId,
+        mimeType: validation.mimeType
+      });
+      const uploaded = await objectStorage.uploadBuffer({
+        objectKey,
+        buffer: validation.buffer,
+        mimeType: validation.mimeType,
+        visibility
+      });
+      const fileId = `fil_${crypto.randomBytes(10).toString('hex')}`;
+      await insertStoredFileInDb({
+        id: fileId,
+        ownerUserId: ownerId,
+        bucket: uploaded.bucket,
+        objectKey: uploaded.objectKey,
+        folder,
+        mimeType: validation.mimeType,
+        sizeBytes: uploaded.sizeBytes,
+        visibility
+      });
+      return res.status(201).json({ fileId, ...uploaded, visibility });
+    } catch (err) {
+      reportCloudError({ err, context: { route: '/api/storage/upload' } });
+      return res.status(502).json({ error: 'Failed to upload file to cloud storage.' });
+    }
+  });
+
+  // Authenticated download URL issuance (owner or public visibility only)
+  app.get('/api/storage/files/:fileId', requireAuth, async (req: AuthRequest, res: Response) => {
+    const fileRecord = await getStoredFileById(req.params.fileId).catch(() => null);
+    if (!fileRecord) {
+      return res.status(404).json({ error: 'File not found.' });
+    }
+    if (fileRecord.visibility !== 'public' && fileRecord.ownerUserId !== req.user?.uid) {
+      return res.status(403).json({ error: 'Forbidden: you do not own this file.' });
+    }
+    if (!objectStorage.isConfigured()) {
+      return res.status(503).json({ error: 'Google Cloud Storage is not configured.' });
+    }
+    try {
+      const signedDownloadUrl = await objectStorage.createSignedDownloadUrl({
+        objectKey: fileRecord.objectKey,
+        expiresInSeconds: 900
+      });
+      return res.json({
+        fileId: fileRecord.id,
+        mimeType: fileRecord.mimeType,
+        sizeBytes: fileRecord.sizeBytes,
+        signedDownloadUrl,
+        expiresInSeconds: 900
+      });
+    } catch (err) {
+      reportCloudError({ err, context: { route: '/api/storage/files/:fileId' } });
+      return res.status(502).json({ error: 'Unable to generate download URL.' });
+    }
+  });
+
+  // Owner-scoped deletion in GCS + metadata ledger
+  app.delete('/api/storage/files/:fileId', requireAuth, async (req: AuthRequest, res: Response) => {
+    const fileRecord = await getStoredFileById(req.params.fileId).catch(() => null);
+    if (!fileRecord) {
+      return res.status(404).json({ error: 'File not found.' });
+    }
+    if (fileRecord.ownerUserId !== req.user?.uid) {
+      return res.status(403).json({ error: 'Forbidden: you do not own this file.' });
+    }
+    if (!objectStorage.isConfigured()) {
+      return res.status(503).json({ error: 'Google Cloud Storage is not configured.' });
+    }
+    try {
+      await objectStorage.deleteObject(fileRecord.objectKey);
+      await markStoredFileDeleted(fileRecord.id);
+      return res.json({ deleted: true, fileId: fileRecord.id });
+    } catch (err) {
+      reportCloudError({ err, context: { route: 'DELETE /api/storage/files/:fileId' } });
+      return res.status(502).json({ error: 'Unable to delete file from cloud storage.' });
+    }
+  });
+
   // Centralized error boundary for malformed JSON / unexpected Express errors
-  app.use('/api', (err: any, _req: Request, res: Response, _next: any) => {
+  app.use('/api', (err: any, req: Request, res: Response, _next: any) => {
     if (err?.type === 'entity.too.large') {
       return res.status(413).json({ error: 'Request payload exceeds maximum allowed size.' });
     }
@@ -3988,6 +4365,10 @@ async function startServer() {
       return res.status(400).json({ error: 'Malformed JSON request body.' });
     }
     const classified = classifyDbError(err);
+    reportCloudError({
+      err,
+      context: { method: req.method, path: req.path, code: classified.code }
+    });
     logStructured('ERROR', 'unhandled_api_error', {
       code: classified.code,
       status: classified.status
@@ -4044,15 +4425,37 @@ async function startServer() {
         .catch(next);
     });
   } else {
-    app.use(express.static(distPath));
+    // CDN-optimized caching: hashed assets immutable 1y, media 1h, HTML always revalidated
+    app.use(
+      express.static(distPath, {
+        etag: true,
+        lastModified: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (/\.(png|jpe?g|webp|svg|ico|woff2?)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+          } else if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+          }
+        }
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
       if (fs.existsSync(indexHtmlPath)) {
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
         res.sendFile(indexHtmlPath);
       } else {
         res.status(200).send('<!doctype html><html><body><h1>LernWelt</h1></body></html>');
       }
     });
   }
+
+  // Periodic background maintenance job (purges expired shared sessions & OTP challenges)
+  const cleanupTimer = setInterval(() => {
+    void jobQueue.enqueue('auth.cleanup_expired', {}).catch(() => {});
+  }, 60 * 60 * 1000);
+  cleanupTimer.unref?.();
 
   const actualPort = await determinePort();
   server.listen(actualPort, '0.0.0.0', () => {
@@ -4061,6 +4464,7 @@ async function startServer() {
       instanceId: runtimeConfig.instanceId,
       nodeEnv: runtimeConfig.nodeEnv,
       redisMode: redisService.getStatus().mode,
+      jobsMode: jobQueue.getStatus().mode,
       gcsConfigured: objectStorage.isConfigured()
     });
 
@@ -4105,6 +4509,7 @@ async function startServer() {
     logStructured('INFO', 'graceful_shutdown_started', { signal });
 
     clearInterval(wsHeartbeat);
+    clearInterval(cleanupTimer);
     wss.clients.forEach((client) => {
       try {
         client.close(1001, 'Server shutting down');
@@ -4121,6 +4526,7 @@ async function startServer() {
       server.close(() => resolve());
     });
     await Promise.allSettled([
+      jobQueue.close(),
       redisService.close(),
       closeDatabasePool()
     ]);

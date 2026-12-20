@@ -20,6 +20,13 @@ export const isDatabaseConfigured = (): boolean => {
   );
 };
 
+// Lightweight query performance & slow-query counters
+let totalQueriesExecuted = 0;
+let slowQueriesCount = 0;
+let failedQueriesCount = 0;
+let maxQueryDurationMs = 0;
+const SLOW_QUERY_THRESHOLD_MS = parsePositiveInt(process.env.SQL_SLOW_QUERY_MS, 500, 50, 10000);
+
 export const createPool = (): Pool => {
   if (!global._postgresPool) {
     const maxConnections = parsePositiveInt(process.env.SQL_POOL_MAX, 10, 1, 50);
@@ -55,19 +62,57 @@ export const createPool = (): Pool => {
         })
       );
     });
+
+    // Warn when clients are waiting for connections (saturation signal)
+    global._postgresPool.on('acquire', () => {
+      const p = global._postgresPool;
+      if (p && p.waitingCount > 0) {
+        console.warn(
+          JSON.stringify({
+            severity: 'WARNING',
+            component: 'postgres-pool',
+            message: 'Pool connection contention detected',
+            totalCount: p.totalCount,
+            idleCount: p.idleCount,
+            waitingCount: p.waitingCount,
+          })
+        );
+      }
+    });
   }
   return global._postgresPool;
 };
 
 export const pool = createPool();
 
-export const db = drizzle(pool, { schema });
+// Instrument drizzle queries via lightweight logger hook (zero SQL parameter leakage)
+export const db = drizzle(pool, {
+  schema,
+  logger: {
+    logQuery(query) {
+      totalQueriesExecuted += 1;
+      if (query.length > 0 && process.env.SQL_LOG_QUERIES === 'true') {
+        console.log(
+          JSON.stringify({
+            severity: 'DEBUG',
+            component: 'postgres-query',
+            statementType: query.trim().split(/\s+/)[0]?.toUpperCase() || 'QUERY',
+          })
+        );
+      }
+    },
+  },
+});
 
 export interface PoolMetrics {
   totalCount: number;
   idleCount: number;
   waitingCount: number;
   configured: boolean;
+  totalQueriesExecuted: number;
+  slowQueriesCount: number;
+  failedQueriesCount: number;
+  maxQueryDurationMs: number;
 }
 
 export function getPoolMetrics(): PoolMetrics {
@@ -76,7 +121,39 @@ export function getPoolMetrics(): PoolMetrics {
     idleCount: pool.idleCount,
     waitingCount: pool.waitingCount,
     configured: isDatabaseConfigured(),
+    totalQueriesExecuted,
+    slowQueriesCount,
+    failedQueriesCount,
+    maxQueryDurationMs,
   };
+}
+
+/**
+ * Wraps any DB call with latency tracking and slow-query alerting (without logging bound parameters).
+ */
+export async function trackDbQuery<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  const start = Date.now();
+  try {
+    const result = await fn();
+    const duration = Date.now() - start;
+    if (duration > maxQueryDurationMs) maxQueryDurationMs = duration;
+    if (duration >= SLOW_QUERY_THRESHOLD_MS) {
+      slowQueriesCount += 1;
+      console.warn(
+        JSON.stringify({
+          severity: 'WARNING',
+          component: 'postgres-slow-query',
+          label,
+          durationMs: duration,
+          thresholdMs: SLOW_QUERY_THRESHOLD_MS,
+        })
+      );
+    }
+    return result;
+  } catch (err: any) {
+    failedQueriesCount += 1;
+    throw err;
+  }
 }
 
 /**
@@ -99,8 +176,11 @@ export async function checkDatabaseReadiness(timeoutMs: number = 3000): Promise<
         timer = setTimeout(() => reject(new Error('Database readiness probe timed out')), timeoutMs);
       }),
     ]);
-    return { ok: true, latencyMs: Date.now() - start };
+    const latencyMs = Date.now() - start;
+    if (latencyMs > maxQueryDurationMs) maxQueryDurationMs = latencyMs;
+    return { ok: true, latencyMs };
   } catch (err: any) {
+    failedQueriesCount += 1;
     return {
       ok: false,
       latencyMs: Date.now() - start,

@@ -587,6 +587,125 @@ export const moderationReports = pgTable(
 );
 
 /**
+ * 18. Shared Auth Sessions (SHA-256 token hash only — never raw session token)
+ */
+export const authSessions = pgTable(
+  'auth_sessions',
+  {
+    id: serial('id').primaryKey(),
+    tokenHash: text('token_hash').notNull().unique(),
+    userId: text('user_id').notNull(),
+    email: text('email').notNull(),
+    role: text('role').notNull().default('learner'),
+    expiresAt: timestamp('expires_at').notNull(),
+    revokedAt: timestamp('revoked_at'),
+    lastSeenAt: timestamp('last_seen_at').defaultNow().notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_auth_sessions_user').on(table.userId),
+    index('idx_auth_sessions_expires').on(table.expiresAt),
+  ]
+);
+
+/**
+ * 19. Shared Expiring OTP Challenges (HMAC/SHA-256 hash — never plaintext OTP)
+ */
+export const otpChallenges = pgTable(
+  'otp_challenges',
+  {
+    challengeId: text('challenge_id').primaryKey(),
+    email: text('email').notNull(),
+    name: text('name').notNull(),
+    nativeLanguage: text('native_language'),
+    bio: text('bio'),
+    otpHash: text('otp_hash').notNull(),
+    purpose: text('purpose').notNull().default('signin'), // signin | create-profile | profile-update
+    profileUserId: text('profile_user_id'),
+    targetLanguageCode: text('target_language_code').notNull().default('de'),
+    level: text('level').notNull().default('B1'),
+    accountExisted: boolean('account_existed').notNull().default(false),
+    attempts: integer('attempts').notNull().default(0),
+    maxAttempts: integer('max_attempts').notNull().default(5),
+    consumedAt: timestamp('consumed_at'),
+    expiresAt: timestamp('expires_at').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_otp_challenges_email_purpose').on(table.email, table.purpose),
+    index('idx_otp_challenges_expires').on(table.expiresAt),
+  ]
+);
+
+/**
+ * 20. Stored Files Metadata (Google Cloud Storage object registry)
+ */
+export const storedFiles = pgTable(
+  'stored_files',
+  {
+    id: text('id').primaryKey(),
+    ownerUserId: text('owner_user_id').notNull(),
+    bucket: text('bucket').notNull(),
+    objectKey: text('object_key').notNull().unique(),
+    folder: text('folder').notNull().default('avatars'), // avatars | attachments | teacher-docs
+    mimeType: text('mime_type').notNull(),
+    sizeBytes: integer('size_bytes').notNull(),
+    visibility: text('visibility').notNull().default('private'), // private | public
+    status: text('status').notNull().default('active'), // active | deleted
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    deletedAt: timestamp('deleted_at'),
+  },
+  (table) => [
+    index('idx_stored_files_owner_status').on(table.ownerUserId, table.status),
+    index('idx_stored_files_created').on(table.createdAt),
+  ]
+);
+
+/**
+ * 21. Background Job Execution Ledger (paired with BullMQ over Redis)
+ */
+export const backgroundJobs = pgTable(
+  'background_jobs',
+  {
+    id: text('id').primaryKey(),
+    queueName: text('queue_name').notNull(),
+    jobName: text('job_name').notNull(),
+    status: text('status').notNull().default('queued'), // queued | active | completed | failed
+    attempts: integer('attempts').notNull().default(0),
+    payloadSummary: jsonb('payload_summary').$type<Record<string, unknown>>(),
+    lastError: text('last_error'),
+    scheduledAt: timestamp('scheduled_at').defaultNow().notNull(),
+    completedAt: timestamp('completed_at'),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_bg_jobs_queue_status').on(table.queueName, table.status),
+    index('idx_bg_jobs_scheduled').on(table.scheduledAt),
+  ]
+);
+
+/**
+ * 22. AI Usage & Daily Cost Control Rollup
+ */
+export const aiUsageDaily = pgTable(
+  'ai_usage_daily',
+  {
+    id: serial('id').primaryKey(),
+    usageDate: text('usage_date').notNull(), // YYYY-MM-DD (UTC)
+    scopeKey: text('scope_key').notNull(), // "global" or "user:<userId>"
+    requestCount: integer('request_count').notNull().default(0),
+    promptChars: integer('prompt_chars').notNull().default(0),
+    responseChars: integer('response_chars').notNull().default(0),
+    estimatedCostMicroUsd: integer('estimated_cost_micro_usd').notNull().default(0),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_ai_usage_daily_scope').on(table.usageDate, table.scopeKey),
+    index('idx_ai_usage_daily_date').on(table.usageDate),
+  ]
+);
+
+/**
  * Drizzle Relations
  */
 export const usersRelations = relations(users, ({ many }) => ({

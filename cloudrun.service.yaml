@@ -60,10 +60,27 @@ spec:
                   key: latest
             - name: GCS_BUCKET
               value: "lernwelt-media-PROJECT_ID"
+            - name: CDN_BASE_URL
+              value: "https://cdn.your-lernwelt-domain.example.com"
             - name: PAYMENT_WEBHOOK_SECRET
               valueFrom:
                 secretKeyRef:
                   name: lernwelt-payment-webhook-secret
+                  key: latest
+            - name: METRICS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: lernwelt-metrics-token
+                  key: latest
+            - name: TURN_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: lernwelt-turn-shared-secret
+                  key: latest
+            - name: OTP_HASH_PEPPER
+              valueFrom:
+                secretKeyRef:
+                  name: lernwelt-otp-hash-pepper
                   key: latest
           startupProbe:
             httpGet:

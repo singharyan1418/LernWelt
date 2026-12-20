@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { Storage } from '@google-cloud/storage';
 import { isSafeObjectKey } from './security.ts';
 
 export const ALLOWED_IMAGE_MIME_TYPES = new Set([
@@ -14,6 +15,8 @@ export interface UploadValidationResult {
   error?: string;
   extension?: string;
   byteLength?: number;
+  mimeType?: string;
+  buffer?: Buffer;
 }
 
 export interface StorageConfig {
@@ -29,6 +32,7 @@ export interface StorageUploadPolicy {
   maxBytes: number;
   allowedMimeTypes: string[];
   publicUrl?: string;
+  signedUploadUrl?: string;
   note?: string;
 }
 
@@ -82,12 +86,21 @@ export function validateAvatarDataUri(dataUri: string): UploadValidationResult {
   }
   const buf = Buffer.from(match[2], 'base64');
   if (buf.length === 0 || buf.length > MAX_AVATAR_BYTES) {
-    return { valid: false, error: `Image exceeds maximum allowed size (${MAX_AVATAR_BYTES / (1024 * 1024)} MB).` };
+    return {
+      valid: false,
+      error: `Image exceeds maximum allowed size (${MAX_AVATAR_BYTES / (1024 * 1024)} MB).`,
+    };
   }
   if (!hasValidImageSignature(buf, mimeType)) {
     return { valid: false, error: 'File content does not match declared image type.' };
   }
-  return { valid: true, extension: extensionForMime(mimeType), byteLength: buf.length };
+  return {
+    valid: true,
+    extension: extensionForMime(mimeType),
+    byteLength: buf.length,
+    mimeType,
+    buffer: buf,
+  };
 }
 
 export function generateSafeObjectKey(params: {
@@ -102,20 +115,29 @@ export function generateSafeObjectKey(params: {
 }
 
 /**
- * Provider-independent Cloud Storage abstraction targeting Google Cloud Storage.
- * When GCS_BUCKET is not provisioned, safely reports fallback mode without failing uploads.
+ * Full Google Cloud Storage service (@google-cloud/storage SDK).
+ * Uses Application Default Credentials (Cloud Run Workload Identity) — zero static keys in code.
+ * Supports: direct upload, V4 signed upload URL, V4 signed authenticated download URL, and deletion.
  */
 export class ObjectStorageService {
-  private readonly bucket?: string;
+  private readonly bucketName?: string;
   private readonly publicBaseUrl?: string;
+  private client: Storage | null = null;
 
   constructor(config: StorageConfig) {
-    this.bucket = config.bucket;
+    this.bucketName = config.bucket;
     this.publicBaseUrl = config.publicBaseUrl;
+    if (this.bucketName) {
+      this.client = new Storage();
+    }
   }
 
   public isConfigured(): boolean {
-    return Boolean(this.bucket);
+    return Boolean(this.bucketName && this.client);
+  }
+
+  public getBucketName(): string | null {
+    return this.bucketName || null;
   }
 
   public getUploadPolicy(params: {
@@ -127,7 +149,7 @@ export class ObjectStorageService {
       return {
         configured: this.isConfigured(),
         provider: this.isConfigured() ? 'gcs' : 'local-inline-fallback',
-        bucket: this.bucket || null,
+        bucket: this.bucketName || null,
         maxBytes: MAX_AVATAR_BYTES,
         allowedMimeTypes: Array.from(ALLOWED_IMAGE_MIME_TYPES),
         note: 'Requested MIME type is not permitted.',
@@ -142,20 +164,111 @@ export class ObjectStorageService {
         bucket: null,
         maxBytes: MAX_AVATAR_BYTES,
         allowedMimeTypes: Array.from(ALLOWED_IMAGE_MIME_TYPES),
-        note: 'Set GCS_BUCKET and IAM signing credentials to enable direct Google Cloud Storage uploads.',
+        note: 'Set GCS_BUCKET and grant Cloud Run IAM Storage Object Admin / Sign Blob role to enable GCS uploads.',
       };
     }
 
-    const baseUrl = this.publicBaseUrl || `https://storage.googleapis.com/${this.bucket}`;
+    const baseUrl = this.publicBaseUrl || `https://storage.googleapis.com/${this.bucketName}`;
     return {
       configured: true,
       provider: 'gcs',
-      bucket: this.bucket!,
+      bucket: this.bucketName!,
       objectKey,
       maxBytes: MAX_AVATAR_BYTES,
       allowedMimeTypes: Array.from(ALLOWED_IMAGE_MIME_TYPES),
       publicUrl: `${baseUrl}/${objectKey}`,
-      note: 'Bucket configured. Attach Cloud Run service account Storage Object Admin / Sign Blob role for V4 signed PUT URLs.',
+      note: 'GCS bucket configured via @google-cloud/storage SDK.',
     };
+  }
+
+  public async createSignedUploadUrl(params: {
+    objectKey: string;
+    mimeType: string;
+    expiresInSeconds?: number;
+  }): Promise<string> {
+    if (!this.isConfigured() || !this.bucketName) {
+      throw new Error('Google Cloud Storage bucket is not configured.');
+    }
+    if (!isSafeObjectKey(params.objectKey)) {
+      throw new Error('Unsafe object key rejected.');
+    }
+    const expires = Date.now() + Math.min(3600, Math.max(60, params.expiresInSeconds || 900)) * 1000;
+    const [url] = await this.client!
+      .bucket(this.bucketName)
+      .file(params.objectKey)
+      .getSignedUrl({
+        version: 'v4',
+        action: 'write',
+        expires,
+        contentType: params.mimeType,
+      });
+    return url;
+  }
+
+  public async uploadBuffer(params: {
+    objectKey: string;
+    buffer: Buffer;
+    mimeType: string;
+    cacheControl?: string;
+    visibility?: 'private' | 'public';
+  }): Promise<{ bucket: string; objectKey: string; sizeBytes: number; url: string }> {
+    if (!this.isConfigured() || !this.bucketName) {
+      throw new Error('Google Cloud Storage bucket is not configured.');
+    }
+    if (!isSafeObjectKey(params.objectKey)) {
+      throw new Error('Unsafe object key rejected.');
+    }
+    const file = this.client!.bucket(this.bucketName).file(params.objectKey);
+    await file.save(params.buffer, {
+      resumable: false,
+      contentType: params.mimeType,
+      metadata: {
+        cacheControl:
+          params.cacheControl ||
+          (params.visibility === 'public' ? 'public, max-age=31536000, immutable' : 'private, max-age=300'),
+      },
+    });
+    const baseUrl = this.publicBaseUrl || `https://storage.googleapis.com/${this.bucketName}`;
+    return {
+      bucket: this.bucketName,
+      objectKey: params.objectKey,
+      sizeBytes: params.buffer.length,
+      url: `${baseUrl}/${params.objectKey}`,
+    };
+  }
+
+  public async createSignedDownloadUrl(params: {
+    objectKey: string;
+    expiresInSeconds?: number;
+  }): Promise<string> {
+    if (!this.isConfigured() || !this.bucketName) {
+      throw new Error('Google Cloud Storage bucket is not configured.');
+    }
+    if (!isSafeObjectKey(params.objectKey)) {
+      throw new Error('Unsafe object key rejected.');
+    }
+    const expires = Date.now() + Math.min(3600, Math.max(60, params.expiresInSeconds || 900)) * 1000;
+    const [url] = await this.client!
+      .bucket(this.bucketName)
+      .file(params.objectKey)
+      .getSignedUrl({
+        version: 'v4',
+        action: 'read',
+        expires,
+      });
+    return url;
+  }
+
+  public async deleteObject(objectKey: string): Promise<void> {
+    if (!this.isConfigured() || !this.bucketName) {
+      throw new Error('Google Cloud Storage bucket is not configured.');
+    }
+    if (!isSafeObjectKey(objectKey)) {
+      throw new Error('Unsafe object key rejected.');
+    }
+    await this.client!
+      .bucket(this.bucketName)
+      .file(objectKey)
+      .delete({ ignoreNotFound: true });
   }
 }

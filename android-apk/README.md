@@ -23,5 +23,15 @@ This folder contains the source files and build script for `LernWelt.apk` (place
 2. Tap the downloaded file on your Android device.
 3. If prompted, allow **Install unknown apps** for your browser or file manager, then tap **Install** (or **Update** if v1.0.0 is already installed).
 
-## Rebuilding
-Run `bash android-apk/build-apk.sh` with `JAVA_HOME` (JDK 17+) and `ANDROID_HOME` (Android SDK platform 34 & build-tools 34.0.0) configured.
+## Rebuilding (Secure Signing)
+Set your signing credentials via environment variables (or CI secrets / Secret Manager) — **never commit keystores or hardcode passwords**:
+```bash
+export KEYSTORE_PATH=/secure/path/lernwelt-release.keystore
+export KEYSTORE_ALIAS=lernwelt
+export KEYSTORE_PASS="your-keystore-password"
+export KEY_PASS="your-key-password"
+bash android-apk/build-apk.sh
+```
+Requires `JAVA_HOME` (JDK 17+) and `ANDROID_HOME` (Android SDK platform 34 & build-tools 34.0.0).
+
+> **Security notice:** If an older `lernwelt-signing.keystore` file exists locally in the repository folder, move it to Secret Manager / CI secrets outside version control and rotate your signing key if it was ever shared or committed.

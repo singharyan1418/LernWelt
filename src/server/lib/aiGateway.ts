@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import { RedisService } from './redis.ts';
 import { logAiUsageInDb } from '../../db/repositories.ts';
+import { getUtcDateKey, incrementAiDailyUsageInDb } from '../../db/authPersistence.ts';
+import { recordAiCostMetric } from './telemetry.ts';
 
 export function buildAiCacheKey(namespace: string, parts: Record<string, unknown>): string {
   const canonical = JSON.stringify(parts, Object.keys(parts).sort());
@@ -11,7 +13,13 @@ export function buildAiCacheKey(namespace: string, parts: Record<string, unknown
 export function isTransientAiError(err: any): boolean {
   if (!err) return false;
   const status = err.status || err.statusCode || err.code;
-  if (status === 429 || status === 503 || status === 504 || status === 'UNAVAILABLE' || status === 'RESOURCE_EXHAUSTED') {
+  if (
+    status === 429 ||
+    status === 503 ||
+    status === 504 ||
+    status === 'UNAVAILABLE' ||
+    status === 'RESOURCE_EXHAUSTED'
+  ) {
     return true;
   }
   const msg = String(err.message || '').toLowerCase();
@@ -26,9 +34,15 @@ export function isTransientAiError(err: any): boolean {
   );
 }
 
-/**
- * Runs an AI call with bounded timeout and exponential backoff + jitter on transient failures.
- */
+export function estimateAiCostMicroUsd(
+  promptChars: number,
+  responseChars: number,
+  microUsdPer1kChars: number = 150
+): number {
+  const totalChars = Math.max(0, promptChars) + Math.max(0, responseChars);
+  return Math.max(1, Math.ceil((totalChars / 1000) * microUsdPer1kChars));
+}
+
 export async function executeAiWithRetry<T>(params: {
   operation: () => Promise<T>;
   timeoutMs: number;
@@ -64,13 +78,74 @@ export async function executeAiWithRetry<T>(params: {
   throw lastErr;
 }
 
+export interface AiBudgetConfig {
+  userDailyLimit: number;
+  globalDailyLimit: number;
+  estimatedMicroUsdPer1kChars: number;
+}
+
 export class AiGatewayService {
   private readonly redis: RedisService;
   private readonly cacheTtlSeconds: number;
+  private readonly budget: AiBudgetConfig;
 
-  constructor(redis: RedisService, cacheTtlSeconds: number = 600) {
+  constructor(
+    redis: RedisService,
+    cacheTtlSeconds: number = 600,
+    budget?: Partial<AiBudgetConfig>
+  ) {
     this.redis = redis;
     this.cacheTtlSeconds = cacheTtlSeconds;
+    this.budget = {
+      userDailyLimit: budget?.userDailyLimit ?? 200,
+      globalDailyLimit: budget?.globalDailyLimit ?? 25000,
+      estimatedMicroUsdPer1kChars: budget?.estimatedMicroUsdPer1kChars ?? 150,
+    };
+  }
+
+  /**
+   * Enforces distributed daily per-user and global Gemini API request ceilings.
+   */
+  public async checkAndConsumeDailyBudget(subjectKey: string): Promise<{
+    allowed: boolean;
+    reason?: 'user_daily_limit' | 'global_daily_limit';
+    userCount: number;
+    globalCount: number;
+  }> {
+    const day = getUtcDateKey();
+    const oneDayMs = 24 * 60 * 60 * 1000;
+    const safeSubject = (subjectKey || 'anonymous').slice(0, 80);
+
+    const [userWin, globalWin] = await Promise.all([
+      this.redis.incrementWindow(`ai:quota:u:${day}:${safeSubject}`, oneDayMs),
+      this.redis.incrementWindow(`ai:quota:g:${day}`, oneDayMs),
+    ]);
+
+    if (globalWin.count > this.budget.globalDailyLimit) {
+      recordAiCostMetric(0, true);
+      return {
+        allowed: false,
+        reason: 'global_daily_limit',
+        userCount: userWin.count,
+        globalCount: globalWin.count,
+      };
+    }
+
+    if (userWin.count > this.budget.userDailyLimit) {
+      recordAiCostMetric(0, true);
+      return {
+        allowed: false,
+        reason: 'user_daily_limit',
+        userCount: userWin.count,
+        globalCount: globalWin.count,
+      };
+    }
+
+    return {
+      allowed: true,
+      userCount: userWin.count,
+      globalCount: globalWin.count,
+    };
   }
 
   public async getCachedJson<T>(key: string): Promise<T | null> {
@@ -103,7 +178,29 @@ export class AiGatewayService {
     responseChars?: number;
     status: 'ok' | 'fallback' | 'rate_limited' | 'error';
   }): void {
-    // Fire-and-forget usage log
+    const promptChars = entry.promptChars || 0;
+    const responseChars = entry.responseChars || 0;
+    const estimatedMicroUsd = entry.cacheHit
+      ? 0
+      : estimateAiCostMicroUsd(promptChars, responseChars, this.budget.estimatedMicroUsdPer1kChars);
+
+    recordAiCostMetric(estimatedMicroUsd, false);
     void logAiUsageInDb(entry);
+    if (!entry.cacheHit && entry.status === 'ok') {
+      void incrementAiDailyUsageInDb({
+        scopeKey: 'global',
+        promptChars,
+        responseChars,
+        estimatedCostMicroUsd: estimatedMicroUsd,
+      });
+      if (entry.userId) {
+        void incrementAiDailyUsageInDb({
+          scopeKey: `user:${entry.userId}`,
+          promptChars,
+          responseChars,
+          estimatedCostMicroUsd: estimatedMicroUsd,
+        });
+      }
+    }
   }
 }

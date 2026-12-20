@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { RedisService } from './redis.ts';
 import type { RuntimeConfig } from '../config/env.ts';
 
@@ -23,10 +24,11 @@ export type BrokerEnvelope =
     };
 
 export const WS_BROKER_CHANNEL = 'lernwelt:ws:events:v1';
+export const PRESENCE_HASH_KEY = 'lernwelt:presence:online:v1';
 
 /**
- * Coordinates WebSocket fan-out across horizontally scaled backend instances
- * via Redis Pub/Sub (falling back safely to local-only delivery when Redis is unset).
+ * Coordinates WebSocket fan-out, signal queues, and shared online presence
+ * across horizontally scaled backend instances via Redis Pub/Sub & Hashes.
  */
 export class RealtimeBroker {
   private readonly redis: RedisService;
@@ -44,7 +46,7 @@ export class RealtimeBroker {
       try {
         const parsed = JSON.parse(raw) as BrokerEnvelope;
         if (!parsed || parsed.instanceId === this.instanceId) {
-          return; // Skip self-emitted envelopes to avoid duplicate delivery
+          return;
         }
         onRemoteEvent(parsed);
       } catch {
@@ -89,9 +91,48 @@ export class RealtimeBroker {
     void this.redis.publish(WS_BROKER_CHANNEL, JSON.stringify(envelope));
   }
 
+  public async pushSharedSignal(targetId: string, signal: Record<string, unknown>): Promise<void> {
+    await this.redis.pushQueueItem(`lw:sig:${targetId}`, JSON.stringify(signal), 80, 300);
+  }
+
+  public async drainSharedSignals(targetId: string): Promise<Array<Record<string, unknown>>> {
+    const rawItems = await this.redis.drainQueue(`lw:sig:${targetId}`);
+    const out: Array<Record<string, unknown>> = [];
+    for (const raw of rawItems) {
+      try {
+        out.push(JSON.parse(raw));
+      } catch {}
+    }
+    return out;
+  }
+
+  public async setSharedPresence(userId: string, userRecord: Record<string, unknown>): Promise<void> {
+    await this.redis.hset(PRESENCE_HASH_KEY, userId, JSON.stringify(userRecord));
+  }
+
+  public async removeSharedPresence(userId: string): Promise<void> {
+    await this.redis.hdel(PRESENCE_HASH_KEY, userId);
+  }
+
+  public async listSharedOnlinePresence(maxAgeMs: number = 120000): Promise<Array<Record<string, unknown>>> {
+    const all = await this.redis.hgetall(PRESENCE_HASH_KEY);
+    const now = Date.now();
+    const out: Array<Record<string, unknown>> = [];
+    for (const [uid, raw] of Object.entries(all)) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (now - Number(parsed.lastSeen || 0) < maxAgeMs) {
+          out.push(parsed);
+        } else {
+          void this.redis.hdel(PRESENCE_HASH_KEY, uid);
+        }
+      } catch {}
+    }
+    return out;
+  }
+
   /**
    * Deduplicates retried client messages using clientMessageId over a bounded TTL window.
-   * Returns true if the message is a duplicate and should be skipped.
    */
   public isDuplicateMessage(key: string, ttlMs: number = 120000): boolean {
     const now = Date.now();
@@ -106,9 +147,6 @@ export class RealtimeBroker {
     return false;
   }
 
-  /**
-   * Per-socket WebSocket rate limiter to protect against message flooding.
-   */
   public allowSocketMessage(socketKey: string, maxPer10s: number): boolean {
     const now = Date.now();
     const existing = this.socketRateWindows.get(socketKey);
@@ -132,12 +170,38 @@ export interface IceServerEntry {
 }
 
 /**
- * Generates server-controlled WebRTC ICE server config (STUN + optional TURN from env).
- * Never exposes TURN secrets when unset; returns working public STUN defaults.
+ * Mints time-limited coturn REST API credentials (HMAC-SHA1) when TURN_SHARED_SECRET is set.
+ * Falls back to static TURN_USERNAME/TURN_CREDENTIAL if configured.
  */
-export function buildIceServersConfig(config: RuntimeConfig): {
+export function buildEphemeralTurnCredentials(params: {
+  sharedSecret: string;
+  userId?: string;
+  ttlSeconds?: number;
+  nowSeconds?: number;
+}): { username: string; credential: string; expiresAtSeconds: number } {
+  const nowSec = params.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const ttl = Math.min(86400, Math.max(300, params.ttlSeconds ?? 3600));
+  const expiresAtSeconds = nowSec + ttl;
+  const safeUser = (params.userId || 'lernwelt').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+  const username = `${expiresAtSeconds}:${safeUser}`;
+  const credential = crypto
+    .createHmac('sha1', params.sharedSecret)
+    .update(username)
+    .digest('base64');
+  return { username, credential, expiresAtSeconds };
+}
+
+/**
+ * Generates server-controlled WebRTC ICE server config (STUN + optional TURN ephemeral or static).
+ */
+export function buildIceServersConfig(
+  config: RuntimeConfig,
+  userId?: string
+): {
   iceServers: IceServerEntry[];
   turnConfigured: boolean;
+  turnMode: 'ephemeral-hmac' | 'static' | 'stun-only';
+  ttlSeconds?: number;
 } {
   const iceServers: IceServerEntry[] = [
     {
@@ -145,17 +209,37 @@ export function buildIceServersConfig(config: RuntimeConfig): {
     },
   ];
 
-  const turnConfigured = Boolean(
-    config.turnUrls.length > 0 && config.turnUsername && config.turnCredential
-  );
+  if (config.turnUrls.length > 0 && config.turnSharedSecret) {
+    const creds = buildEphemeralTurnCredentials({
+      sharedSecret: config.turnSharedSecret,
+      userId,
+      ttlSeconds: config.turnCredentialTtlSeconds,
+    });
+    iceServers.push({
+      urls: config.turnUrls,
+      username: creds.username,
+      credential: creds.credential,
+    });
+    return {
+      iceServers,
+      turnConfigured: true,
+      turnMode: 'ephemeral-hmac',
+      ttlSeconds: config.turnCredentialTtlSeconds,
+    };
+  }
 
-  if (turnConfigured) {
+  if (config.turnUrls.length > 0 && config.turnUsername && config.turnCredential) {
     iceServers.push({
       urls: config.turnUrls,
       username: config.turnUsername,
       credential: config.turnCredential,
     });
+    return {
+      iceServers,
+      turnConfigured: true,
+      turnMode: 'static',
+    };
   }
 
-  return { iceServers, turnConfigured };
+  return { iceServers, turnConfigured: false, turnMode: 'stun-only' };
 }

@@ -21,9 +21,11 @@ export interface RuntimeConfig {
   nodeEnv: string;
   isProduction: boolean;
   appUrl: string | undefined;
+  cdnBaseUrl: string | undefined;
   instanceId: string;
   corsAllowedOrigins: string[];
   redisUrl: string | undefined;
+  requireRedisInProduction: boolean;
   gcsBucket: string | undefined;
   gcsPublicBaseUrl: string | undefined;
   paymentProvider: string;
@@ -31,8 +33,12 @@ export interface RuntimeConfig {
   turnUrls: string[];
   turnUsername: string | undefined;
   turnCredential: string | undefined;
+  turnSharedSecret: string | undefined;
+  turnCredentialTtlSeconds: number;
   stunUrls: string[];
   geminiConfigured: boolean;
+  metricsToken: string | undefined;
+  enableDemoAccounts: boolean;
   rateLimits: {
     globalPerMin: number;
     authPerMin: number;
@@ -45,6 +51,9 @@ export interface RuntimeConfig {
     fallbackTimeoutMs: number;
     maxPromptChars: number;
     cacheTtlSeconds: number;
+    userDailyLimit: number;
+    globalDailyLimit: number;
+    estimatedMicroUsdPer1kChars: number;
   };
   ws: {
     heartbeatMs: number;
@@ -54,7 +63,9 @@ export interface RuntimeConfig {
 
 export function loadRuntimeConfig(): RuntimeConfig {
   const nodeEnv = process.env.NODE_ENV || 'development';
+  const isProduction = nodeEnv === 'production';
   const appUrl = process.env.APP_URL?.trim().replace(/\/+$/, '');
+  const cdnBaseUrl = process.env.CDN_BASE_URL?.trim().replace(/\/+$/, '') || undefined;
   const configuredOrigins = parseOriginList(process.env.CORS_ALLOWED_ORIGINS);
   if (appUrl && !configuredOrigins.includes(appUrl)) {
     configuredOrigins.push(appUrl);
@@ -75,25 +86,39 @@ export function loadRuntimeConfig(): RuntimeConfig {
   const geminiKey = process.env.GEMINI_API_KEY;
   const geminiConfigured = Boolean(geminiKey && geminiKey !== 'MY_GEMINI_API_KEY');
 
+  // Demo accounts are STRICTLY disabled in production (never auto-seeded with hardcoded passwords)
+  const enableDemoAccounts = !isProduction && process.env.ENABLE_DEMO_ACCOUNTS === 'true';
+
+  // In production, Redis is required unless explicitly overridden during single-instance staging
+  const requireRedisInProduction =
+    isProduction && process.env.ALLOW_MEMORY_REDIS_IN_PROD !== 'true';
+
   return {
     nodeEnv,
-    isProduction: nodeEnv === 'production',
+    isProduction,
     appUrl,
+    cdnBaseUrl,
     instanceId:
       process.env.K_REVISION ||
       process.env.INSTANCE_ID ||
       `lw-${process.pid}-${Math.random().toString(36).slice(2, 8)}`,
     corsAllowedOrigins: configuredOrigins,
     redisUrl: process.env.REDIS_URL?.trim() || undefined,
+    requireRedisInProduction,
     gcsBucket: process.env.GCS_BUCKET?.trim() || undefined,
-    gcsPublicBaseUrl: process.env.GCS_PUBLIC_BASE_URL?.trim().replace(/\/+$/, '') || undefined,
+    gcsPublicBaseUrl:
+      process.env.GCS_PUBLIC_BASE_URL?.trim().replace(/\/+$/, '') || cdnBaseUrl || undefined,
     paymentProvider: (process.env.PAYMENT_PROVIDER || 'internal').trim().toLowerCase(),
     paymentWebhookSecret: process.env.PAYMENT_WEBHOOK_SECRET?.trim() || undefined,
     turnUrls: rawTurnUrls,
     turnUsername: process.env.TURN_USERNAME?.trim() || undefined,
     turnCredential: process.env.TURN_CREDENTIAL?.trim() || undefined,
+    turnSharedSecret: process.env.TURN_SHARED_SECRET?.trim() || undefined,
+    turnCredentialTtlSeconds: parsePositiveInt(process.env.TURN_CREDENTIAL_TTL_SECONDS, 3600, 300, 86400),
     stunUrls: rawStunUrls,
     geminiConfigured,
+    metricsToken: process.env.METRICS_TOKEN?.trim() || undefined,
+    enableDemoAccounts,
     rateLimits: {
       globalPerMin: parsePositiveInt(process.env.RATE_LIMIT_GLOBAL_PER_MIN, 240, 20, 5000),
       authPerMin: parsePositiveInt(process.env.RATE_LIMIT_AUTH_PER_MIN, 25, 5, 300),
@@ -106,6 +131,14 @@ export function loadRuntimeConfig(): RuntimeConfig {
       fallbackTimeoutMs: parsePositiveInt(process.env.AI_FALLBACK_TIMEOUT_MS, 18000, 2000, 45000),
       maxPromptChars: parsePositiveInt(process.env.AI_MAX_PROMPT_CHARS, 4000, 200, 20000),
       cacheTtlSeconds: parsePositiveInt(process.env.AI_CACHE_TTL_SECONDS, 600, 30, 86400),
+      userDailyLimit: parsePositiveInt(process.env.AI_USER_DAILY_LIMIT, 200, 5, 50000),
+      globalDailyLimit: parsePositiveInt(process.env.AI_GLOBAL_DAILY_LIMIT, 25000, 50, 5000000),
+      estimatedMicroUsdPer1kChars: parsePositiveInt(
+        process.env.AI_ESTIMATED_MICRO_USD_PER_1K_CHARS,
+        150,
+        1,
+        100000
+      ),
     },
     ws: {
       heartbeatMs: parsePositiveInt(process.env.WS_HEARTBEAT_MS, 25000, 5000, 60000),

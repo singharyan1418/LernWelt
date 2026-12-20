@@ -1,0 +1,44 @@
+name: Backend Security & Verification CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: TypeScript type check
+        run: npm run lint
+
+      - name: Backend unit tests
+        run: npx tsx --test src/server/lib/backendInfrastructure.test.ts
+
+      - name: Production build
+        run: npm run build
+
+      - name: Dependency vulnerability scan
+        run: bun audit || true
+
+      - name: Block committed signing keys & secrets
+        run: |
+          if git ls-files | grep -E '\.(keystore|jks|p12|pem|key)$|^\.env$'; then
+            echo "ERROR: Private signing key or .env file detected in git!"
+            exit 1
+          fi

@@ -2,6 +2,7 @@
 set -euo pipefail
 
 # Build LernWelt.apk using Android SDK command-line tools (no Gradle required).
+# SECURITY: Signing credentials MUST be supplied via environment / CI secrets.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -11,6 +12,16 @@ BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
 PLATFORM_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
 
 export PATH="$JAVA_HOME/bin:$BUILD_TOOLS:$PATH"
+
+: "${KEYSTORE_PATH:?KEYSTORE_PATH must point to your external signing keystore}"
+: "${KEYSTORE_ALIAS:?KEYSTORE_ALIAS must be set}"
+: "${KEYSTORE_PASS:?KEYSTORE_PASS must be set via secret manager}"
+: "${KEY_PASS:?KEY_PASS must be set via secret manager}"
+
+if [ ! -f "$KEYSTORE_PATH" ]; then
+  echo "ERROR: Signing keystore not found at $KEYSTORE_PATH" >&2
+  exit 1
+fi
 
 BUILD_DIR="$SCRIPT_DIR/build"
 rm -rf "$BUILD_DIR"
@@ -28,7 +39,7 @@ mkdir -p "$BUILD_DIR/compiled" "$BUILD_DIR/gen" "$BUILD_DIR/classes" "$BUILD_DIR
   --auto-add-overlay \
   "$BUILD_DIR/compiled/res.zip"
 
-# 3. Compile Java sources (target Java 8 bytecode with Android platform bootclasspath)
+# 3. Compile Java sources
 javac -source 8 -target 8 \
   -bootclasspath "$PLATFORM_JAR" \
   -classpath "$PLATFORM_JAR" \
@@ -44,7 +55,7 @@ done < <(find "$BUILD_DIR/classes" -name '*.class' -print0)
 
 "$BUILD_TOOLS/d8" --lib "$PLATFORM_JAR" --min-api 24 --output "$BUILD_DIR/dex" "${CLASS_FILES[@]}"
 
-# 5. Add classes.dex to the APK archive using python3 zipfile
+# 5. Add classes.dex to the APK archive
 python3 - "$BUILD_DIR/app-unsigned-unaligned.apk" "$BUILD_DIR/dex/classes.dex" <<'PY'
 import sys, zipfile
 apk_path, dex_path = sys.argv[1], sys.argv[2]
@@ -52,44 +63,25 @@ with zipfile.ZipFile(apk_path, 'a', compression=zipfile.ZIP_DEFLATED) as zf:
     zf.write(dex_path, arcname='classes.dex')
 PY
 
-# 6. Align APK on 4-byte boundaries (required by Android)
+# 6. Align APK on 4-byte boundaries
 "$BUILD_TOOLS/zipalign" -f -p 4 \
   "$BUILD_DIR/app-unsigned-unaligned.apk" \
   "$BUILD_DIR/app-unsigned-aligned.apk"
 
-# 7. Create a persistent signing keystore if missing
-KEYSTORE="$SCRIPT_DIR/lernwelt-signing.keystore"
-KEY_ALIAS="lernwelt"
-STORE_PASS="${KEYSTORE_PASS:-lernwelt123}"
-KEY_PASS="${KEY_PASS:-lernwelt123}"
-
-if [ ! -f "$KEYSTORE" ]; then
-  keytool -genkeypair -v \
-    -keystore "$KEYSTORE" \
-    -alias "$KEY_ALIAS" \
-    -keyalg RSA \
-    -keysize 2048 \
-    -validity 10000 \
-    -storetype PKCS12 \
-    -storepass "$STORE_PASS" \
-    -keypass "$KEY_PASS" \
-    -dname "CN=LernWelt, O=LernWelt, L=Global, C=US"
-fi
-
-# 8. Sign APK with v1, v2, and v3 schemes (maximum Android 7–15 compatibility)
+# 7. Sign APK with external keystore credentials (v1, v2, and v3 schemes)
 OUTPUT_APK="$PROJECT_ROOT/LernWelt.apk"
 "$BUILD_TOOLS/apksigner" sign \
-  --ks "$KEYSTORE" \
-  --ks-key-alias "$KEY_ALIAS" \
-  --ks-pass "pass:$STORE_PASS" \
-  --key-pass "pass:$KEY_PASS" \
+  --ks "$KEYSTORE_PATH" \
+  --ks-key-alias "$KEYSTORE_ALIAS" \
+  --ks-pass "env:KEYSTORE_PASS" \
+  --key-pass "env:KEY_PASS" \
   --v1-signing-enabled true \
   --v2-signing-enabled true \
   --v3-signing-enabled true \
   --out "$OUTPUT_APK" \
   "$BUILD_DIR/app-unsigned-aligned.apk"
 
-# 9. Verify signature and manifest metadata
+# 8. Verify signature and manifest metadata
 "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUTPUT_APK"
 "$BUILD_TOOLS/aapt2" dump badging "$OUTPUT_APK" | head -n 20
 "$BUILD_TOOLS/zipalign" -c -v 4 "$OUTPUT_APK" | tail -n 5

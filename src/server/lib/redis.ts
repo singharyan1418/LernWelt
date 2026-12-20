@@ -13,37 +13,49 @@ interface MemoryCounterEntry {
 }
 
 export interface RedisAdapterStatus {
-  mode: 'redis' | 'memory-fallback';
+  mode: 'redis' | 'memory-fallback' | 'unavailable-required';
   configured: boolean;
   connected: boolean;
+  requiredInProduction: boolean;
+  healthy: boolean;
   lastErrorCode?: string;
 }
 
 const MAX_MEMORY_CACHE_ENTRIES = 2000;
 
 /**
- * Optional Managed Redis layer (Google Cloud Memorystore / Redis) with
- * automatic graceful degradation to bounded in-memory TTL cache + EventEmitter pub/sub.
- * Never crashes the server when REDIS_URL is unset or Redis drops temporarily.
+ * Managed Redis adapter (Google Cloud Memorystore / Redis).
+ * - In development/local preview: degrades gracefully to bounded in-memory TTL cache + EventEmitter pub/sub.
+ * - In production (when requireInProduction = true): reports healthy=false and mode="unavailable-required"
+ *   instead of silently masking a missing/unreachable Redis dependency.
  */
 export class RedisService {
   private readonly redisUrl?: string;
+  private readonly requireInProduction: boolean;
   private pubClient: Redis | null = null;
   private subClient: Redis | null = null;
   private localBus = new EventEmitter();
   private memoryCache = new Map<string, MemoryCacheEntry>();
   private memoryCounters = new Map<string, MemoryCounterEntry>();
+  private memoryLists = new Map<string, string[]>();
+  private memoryHashes = new Map<string, Map<string, string>>();
   private subscriptions = new Map<string, Set<(message: string) => void>>();
   private connected = false;
   private lastErrorCode: string | undefined;
   private circuitOpenUntil = 0;
 
-  constructor(redisUrl?: string) {
+  constructor(redisUrl?: string, options?: { requireInProduction?: boolean }) {
     this.redisUrl = redisUrl;
+    this.requireInProduction = Boolean(options?.requireInProduction);
     this.localBus.setMaxListeners(50);
 
     if (redisUrl) {
       this.initializeClients(redisUrl);
+    } else if (this.requireInProduction) {
+      this.lastErrorCode = 'REDIS_URL_MISSING';
+      logStructured('ERROR', 'redis_required_missing_in_production', {
+        hint: 'Set REDIS_URL in Secret Manager (Cloud Memorystore) for multi-instance production.',
+      });
     }
   }
 
@@ -55,7 +67,7 @@ export class RedisService {
         enableOfflineQueue: false,
         connectTimeout: 4000,
         retryStrategy: (times: number) => {
-          if (times > 5) return null; // Stop tight retry loops; rely on graceful fallback
+          if (times > 8) return this.requireInProduction ? 10000 : null;
           return Math.min(3000, times * 400);
         },
         ...(url.startsWith('rediss://') ? { tls: {} } : {}),
@@ -75,10 +87,13 @@ export class RedisService {
         this.connected = false;
         this.lastErrorCode = err?.code || 'REDIS_ERROR';
         this.circuitOpenUntil = Date.now() + 15000;
+        if (this.requireInProduction) {
+          logStructured('ERROR', 'redis_connection_error', { code: this.lastErrorCode });
+        }
       });
 
       this.subClient.on('error', () => {
-        // Silently degrade to local bus; pubClient already records error code
+        // pubClient logs the structured error
       });
 
       this.subClient.on('message', (channel: string, message: string) => {
@@ -93,7 +108,6 @@ export class RedisService {
         }
       });
 
-      // Non-blocking background connect so startup never stalls on Redis
       void this.pubClient.connect().catch(() => {
         this.circuitOpenUntil = Date.now() + 15000;
       });
@@ -102,6 +116,7 @@ export class RedisService {
       this.pubClient = null;
       this.subClient = null;
       this.connected = false;
+      this.lastErrorCode = 'REDIS_INIT_FAILED';
     }
   }
 
@@ -109,11 +124,39 @@ export class RedisService {
     return Boolean(this.pubClient && this.connected && Date.now() >= this.circuitOpenUntil);
   }
 
+  public getRawUrl(): string | undefined {
+    return this.redisUrl;
+  }
+
   public getStatus(): RedisAdapterStatus {
+    const active = this.canUseRedis();
+    if (active) {
+      return {
+        mode: 'redis',
+        configured: Boolean(this.redisUrl),
+        connected: true,
+        requiredInProduction: this.requireInProduction,
+        healthy: true,
+      };
+    }
+
+    if (this.requireInProduction) {
+      return {
+        mode: 'unavailable-required',
+        configured: Boolean(this.redisUrl),
+        connected: false,
+        requiredInProduction: true,
+        healthy: false,
+        lastErrorCode: this.lastErrorCode || 'REDIS_DISCONNECTED',
+      };
+    }
+
     return {
-      mode: this.canUseRedis() ? 'redis' : 'memory-fallback',
+      mode: 'memory-fallback',
       configured: Boolean(this.redisUrl),
-      connected: this.connected,
+      connected: false,
+      requiredInProduction: false,
+      healthy: true,
       ...(this.lastErrorCode ? { lastErrorCode: this.lastErrorCode } : {}),
     };
   }
@@ -167,7 +210,87 @@ export class RedisService {
   }
 
   /**
-   * Distributed fixed-window counter for rate limiting across Cloud Run instances.
+   * Distributed list push + drain for WebRTC/HTTP fallback signal queues.
+   */
+  public async pushQueueItem(key: string, value: string, maxItems: number = 80, ttlSec: number = 300): Promise<void> {
+    if (this.canUseRedis()) {
+      try {
+        await this.pubClient!.rpush(key, value);
+        await this.pubClient!.ltrim(key, -maxItems, -1);
+        await this.pubClient!.expire(key, ttlSec);
+        return;
+      } catch {
+        this.circuitOpenUntil = Date.now() + 10000;
+      }
+    }
+    const list = this.memoryLists.get(key) || [];
+    list.push(value);
+    while (list.length > maxItems) list.shift();
+    this.memoryLists.set(key, list);
+  }
+
+  public async drainQueue(key: string): Promise<string[]> {
+    if (this.canUseRedis()) {
+      try {
+        const items = await this.pubClient!.lrange(key, 0, -1);
+        await this.pubClient!.del(key);
+        return items || [];
+      } catch {
+        this.circuitOpenUntil = Date.now() + 10000;
+      }
+    }
+    const items = this.memoryLists.get(key) || [];
+    this.memoryLists.delete(key);
+    return items;
+  }
+
+  /**
+   * Distributed hash helpers for shared online presence snapshots across Cloud Run instances.
+   */
+  public async hset(hashKey: string, field: string, value: string): Promise<void> {
+    if (this.canUseRedis()) {
+      try {
+        await this.pubClient!.hset(hashKey, field, value);
+        return;
+      } catch {
+        this.circuitOpenUntil = Date.now() + 10000;
+      }
+    }
+    let map = this.memoryHashes.get(hashKey);
+    if (!map) {
+      map = new Map();
+      this.memoryHashes.set(hashKey, map);
+    }
+    map.set(field, value);
+  }
+
+  public async hdel(hashKey: string, field: string): Promise<void> {
+    if (this.canUseRedis()) {
+      try {
+        await this.pubClient!.hdel(hashKey, field);
+      } catch {}
+    }
+    this.memoryHashes.get(hashKey)?.delete(field);
+  }
+
+  public async hgetall(hashKey: string): Promise<Record<string, string>> {
+    if (this.canUseRedis()) {
+      try {
+        return await this.pubClient!.hgetall(hashKey);
+      } catch {
+        this.circuitOpenUntil = Date.now() + 10000;
+      }
+    }
+    const out: Record<string, string> = {};
+    const map = this.memoryHashes.get(hashKey);
+    if (map) {
+      for (const [k, v] of map.entries()) out[k] = v;
+    }
+    return out;
+  }
+
+  /**
+   * Distributed fixed-window counter for rate limiting and daily AI budgets across Cloud Run instances.
    */
   public async incrementWindow(
     key: string,
@@ -243,15 +366,16 @@ export class RedisService {
         try {
           await this.subClient.subscribe(channel);
         } catch {
-          // Graceful fallback already registered on localBus
+          // Fallback already wired
         }
       }
     }
     set.add(handler);
   }
 
-  public async ping(timeoutMs: number = 1500): Promise<boolean> {
-    if (!this.canUseRedis()) return false;
+  public async ping(timeoutMs: number = 1500): Promise<{ ok: boolean; latencyMs: number }> {
+    const start = Date.now();
+    if (!this.canUseRedis()) return { ok: false, latencyMs: 0 };
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const res = await Promise.race([
@@ -260,9 +384,9 @@ export class RedisService {
           timer = setTimeout(() => reject(new Error('timeout')), timeoutMs);
         }),
       ]);
-      return res === 'PONG';
+      return { ok: res === 'PONG', latencyMs: Date.now() - start };
     } catch {
-      return false;
+      return { ok: false, latencyMs: Date.now() - start };
     } finally {
       if (timer) clearTimeout(timer);
     }

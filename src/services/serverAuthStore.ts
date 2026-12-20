@@ -147,14 +147,20 @@ export class ServerAuthManager {
     this.persistFilePath = options?.persistFilePath ?? null;
     this.loadFromDisk();
 
-    if (options?.seedDemoAccount !== false) {
+    const demoPassword = process.env.DEMO_ACCOUNT_PASSWORD?.trim();
+    const allowDemoSeed =
+      options?.seedDemoAccount === true &&
+      process.env.NODE_ENV !== 'production' &&
+      Boolean(demoPassword && demoPassword.length >= 8);
+
+    if (allowDemoSeed && demoPassword) {
       const demoSeeds = [
         { userId: 'usr_alex_rivera', email: 'alex.rivera@lernwelt.io', name: 'Alex Rivera' },
         { userId: 'usr_alex_gmail', email: 'alex.rivera@gmail.com', name: 'Alex Rivera' }
       ];
       for (const seedInfo of demoSeeds) {
         if (!this.accountsById.has(seedInfo.userId)) {
-          const { salt, hash } = hashPasswordScrypt('LernWelt2026');
+          const { salt, hash } = hashPasswordScrypt(demoPassword);
           const seeded: StoredAccountRecord = {
             userId: seedInfo.userId,
             email: seedInfo.email,
