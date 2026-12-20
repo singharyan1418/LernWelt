@@ -73,6 +73,51 @@ import {
   listStudyTasksByUid,
   updateStudyTaskForUser
 } from '../db/studyTasks.ts';
+import {
+  checkDatabaseReadiness,
+  closeDatabasePool,
+  getPoolMetrics
+} from '../db/index.ts';
+import { classifyDbError } from '../db/errors.ts';
+import {
+  appendDrillHistoryInDb,
+  createModerationReportInDb,
+  createNotificationInDb,
+  ensureDefaultSubscriptionPlans,
+  insertMessageInDb,
+  listActiveSubscriptionPlans,
+  listRoomMessagesPaginated,
+  listRoomsFromDb,
+  listTeacherApplicationsFromDb,
+  listTeacherBookingsFromDb,
+  listTeacherPassesFromDb,
+  listUserNotifications,
+  listUserSubscriptionsFromDb,
+  markNotificationRead,
+  recordPaymentAndSubscriptionTx,
+  upsertRoomInDb,
+  upsertTeacherApplicationInDb,
+  upsertTeacherBookingInDb,
+  upsertTeacherPassInDb,
+  upsertUserPresenceInDb
+} from '../db/repositories.ts';
+import { runtimeConfig } from './config/env.ts';
+import { logStructured, requestTracingMiddleware } from './lib/logger.ts';
+import { RedisService } from './lib/redis.ts';
+import {
+  createCorsMiddleware,
+  createRateLimiter,
+  createSecurityHeadersMiddleware,
+  sanitizePlainText
+} from './lib/security.ts';
+import { ObjectStorageService } from './lib/storage.ts';
+import { AiGatewayService } from './lib/aiGateway.ts';
+import { RealtimeBroker, buildIceServersConfig } from './lib/realtimeBroker.ts';
+import {
+  derivePaymentIdempotencyKey,
+  resolveAuthoritativeTeacherPlan,
+  verifyPaymentWebhook
+} from './lib/payments.ts';
 
 dotenv.config();
 
@@ -123,7 +168,74 @@ async function determinePort(): Promise<number> {
   });
 }
 
-app.use(express.json({ limit: '15mb' }));
+// Core scalable backend services (gracefully degrade when optional env vars are unset)
+const redisService = new RedisService(runtimeConfig.redisUrl);
+const objectStorage = new ObjectStorageService({
+  bucket: runtimeConfig.gcsBucket,
+  publicBaseUrl: runtimeConfig.gcsPublicBaseUrl
+});
+const aiGateway = new AiGatewayService(redisService, runtimeConfig.ai.cacheTtlSeconds);
+const realtimeBroker = new RealtimeBroker(redisService, runtimeConfig.instanceId);
+
+// Cloud Run reverse-proxy awareness + tracing + security headers + explicit CORS
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(requestTracingMiddleware);
+app.use(createSecurityHeadersMiddleware(runtimeConfig.isProduction));
+app.use(createCorsMiddleware(runtimeConfig.corsAllowedOrigins, runtimeConfig.isProduction));
+
+// Route-scoped body limits: 15mb only for photo/audio upload endpoints; 1mb default everywhere else
+app.use(
+  ['/api/auth/update-profile', '/api/ai/pronunciation'],
+  express.json({ limit: '15mb' })
+);
+// Raw body capture strictly for payment webhook HMAC verification
+app.use(
+  '/api/webhooks/payments',
+  express.raw({ type: 'application/json', limit: '256kb' })
+);
+app.use(express.json({ limit: '1mb' }));
+
+// Distributed-ready rate limiters (Redis-backed with automatic in-memory fallback)
+app.use(
+  '/api',
+  createRateLimiter({
+    redis: redisService,
+    bucket: 'global',
+    maxRequests: runtimeConfig.rateLimits.globalPerMin,
+    windowMs: 60000
+  })
+);
+app.use(
+  ['/api/auth/login', '/api/auth/register', '/api/auth/request-otp', '/api/auth/verify-otp'],
+  createRateLimiter({
+    redis: redisService,
+    bucket: 'auth',
+    maxRequests: runtimeConfig.rateLimits.authPerMin,
+    windowMs: 60000,
+    message: 'Too many authentication attempts. Please wait a minute and try again.'
+  })
+);
+app.use(
+  '/api/ai',
+  createRateLimiter({
+    redis: redisService,
+    bucket: 'ai',
+    maxRequests: runtimeConfig.rateLimits.aiPerMin,
+    windowMs: 60000,
+    message: 'AI rate limit reached for this minute. Please pause briefly before sending another request.'
+  })
+);
+app.use(
+  '/api/teachers/access/pay',
+  createRateLimiter({
+    redis: redisService,
+    bucket: 'payment',
+    maxRequests: runtimeConfig.rateLimits.paymentPerMin,
+    windowMs: 60000,
+    message: 'Too many payment attempts. Please wait a moment and try again.'
+  })
+);
 
 // Persistent 2-step Verified Auth Store & Server-Authoritative Verified Random Matchmaker
 const serverAuth = new ServerAuthManager({
@@ -1624,6 +1736,17 @@ function appendServerHistoryForLanguage(language: string, entries: string[]): vo
   }
   serverDrillHistoryByLang.set(key, updated.slice(-MAX_SERVER_DRILL_HISTORY));
   saveServerDrillHistory();
+  const dbBatch = entries
+    .map((item) => String(item || '').trim())
+    .filter(Boolean)
+    .map((promptText) => ({
+      normalizedKey: normalizeDrillKey(promptText),
+      promptText
+    }))
+    .filter((e) => e.normalizedKey.length > 0);
+  if (dbBatch.length > 0) {
+    void appendDrillHistoryInDb(language, dbBatch);
+  }
 }
 
 loadServerDrillHistory();
@@ -2210,7 +2333,7 @@ const signalQueues = new Map<string, any[]>();
 const roomChatHistory = new Map<string, any[]>();
 let globalWssRef: WebSocketServer | null = null;
 
-function broadcastToAllSockets(payload: any) {
+function sendLocalToAllSockets(payload: any) {
   if (!globalWssRef) return;
   const raw = JSON.stringify(payload);
   globalWssRef.clients.forEach(client => {
@@ -2224,6 +2347,11 @@ function broadcastToAllSockets(payload: any) {
   });
 }
 
+function broadcastToAllSockets(payload: any) {
+  sendLocalToAllSockets(payload);
+  realtimeBroker.publishGlobalBroadcast(payload);
+}
+
 function queueSignal(targetId: string, signal: any) {
   const q = signalQueues.get(targetId) || [];
   q.push(signal);
@@ -2231,11 +2359,7 @@ function queueSignal(targetId: string, signal: any) {
   signalQueues.set(targetId, q);
 }
 
-/**
- * Sends a payload to a specific peerId (preferred for WebRTC signaling) or userId (for presence calls)
- * WITHOUT duplicating delivery across multiple room sockets.
- */
-function sendToTargetPeer(targetId: string, payload: any, excludeWs?: WebSocket): boolean {
+function deliverLocalToTargetPeer(targetId: string, payload: any, excludeWs?: WebSocket): boolean {
   const directPeerWs = peerSockets.get(targetId);
   if (directPeerWs && directPeerWs !== excludeWs && directPeerWs.readyState === WebSocket.OPEN) {
     directPeerWs.send(JSON.stringify(payload));
@@ -2253,14 +2377,23 @@ function sendToTargetPeer(targetId: string, payload: any, excludeWs?: WebSocket)
       }
     });
   }
-
-  if (!delivered) {
-    queueSignal(targetId, payload);
-  }
   return delivered;
 }
 
-function broadcastToRoom(roomId: string, payload: any, excludeWs?: WebSocket, excludePeerId?: string) {
+/**
+ * Sends a payload to a specific peerId (preferred for WebRTC signaling) or userId (for presence calls)
+ * WITHOUT duplicating delivery across multiple room sockets, and bridges across instances via Redis.
+ */
+function sendToTargetPeer(targetId: string, payload: any, excludeWs?: WebSocket): boolean {
+  const deliveredLocally = deliverLocalToTargetPeer(targetId, payload, excludeWs);
+  if (!deliveredLocally) {
+    realtimeBroker.publishDirectPeer(targetId, payload);
+    queueSignal(targetId, payload);
+  }
+  return deliveredLocally;
+}
+
+function deliverLocalToRoom(roomId: string, payload: any, excludeWs?: WebSocket, excludePeerId?: string) {
   const sockets = roomSockets.get(roomId);
   if (sockets) {
     const raw = JSON.stringify(payload);
@@ -2273,6 +2406,16 @@ function broadcastToRoom(roomId: string, payload: any, excludeWs?: WebSocket, ex
       sock.send(raw);
     });
   }
+}
+
+function broadcastToRoom(roomId: string, payload: any, excludeWs?: WebSocket, excludePeerId?: string) {
+  deliverLocalToRoom(roomId, payload, excludeWs, excludePeerId);
+  realtimeBroker.publishRoomBroadcast({
+    roomId,
+    payload,
+    excludePeerId,
+    excludeSenderId: excludePeerId
+  });
 }
 
 /**
@@ -2331,6 +2474,17 @@ app.post('/api/presence/register', (req: Request, res: Response) => {
   };
 
   activeUsers.set(user.id, updatedUser);
+  void upsertUserPresenceInDb({
+    userId: updatedUser.id,
+    displayName: updatedUser.name,
+    status: updatedUser.currentRoomId ? 'in_room' : 'online',
+    device: updatedUser.device,
+    currentRoomId: updatedUser.currentRoomId,
+    learningLanguage: updatedUser.learningLanguage,
+    nativeLanguage: updatedUser.nativeLanguage,
+    country: updatedUser.country,
+    isVerified: updatedUser.isVerified
+  }).catch(() => {});
   return res.json({ success: true, user: updatedUser });
 });
 
@@ -2591,6 +2745,41 @@ app.post('/api/teachers/access/pay', (req: Request, res: Response) => {
   teacherAccessPasses.set(userKey, updatedPasses);
   savePersistedTeacherPasses();
 
+  // Persist authoritative subscription + payment transaction idempotently to PostgreSQL
+  const authoritativePlan = resolveAuthoritativeTeacherPlan(cleanTeacherId);
+  const idempotencyKey = derivePaymentIdempotencyKey({
+    headerKey: typeof req.headers['x-idempotency-key'] === 'string' ? req.headers['x-idempotency-key'] : null,
+    userId: cleanUserId,
+    teacherId: cleanTeacherId,
+    paymentRef: String(transactionReference || pass.id)
+  });
+
+  void Promise.allSettled([
+    upsertTeacherPassInDb(userKey, pass),
+    recordPaymentAndSubscriptionTx({
+      transactionId: `tx_${pass.id}`,
+      idempotencyKey,
+      userId: cleanUserId,
+      userEmail: userEmail ? String(userEmail).toLowerCase() : '',
+      planId: authoritativePlan.id,
+      teacherId: cleanTeacherId,
+      provider: runtimeConfig.paymentProvider,
+      paymentMethodLabel: 'QR / UPI',
+      amountMinor: authoritativePlan.amountMinor,
+      currency: authoritativePlan.currency,
+      referenceCode: pass.paymentSummary,
+      verifiedByWebhook: false,
+      durationDays: authoritativePlan.billingPeriodDays
+    }),
+    createNotificationInDb({
+      id: `notif_${pass.id}`,
+      userId: cleanUserId,
+      type: 'payment',
+      title: 'Teacher Pass Activated',
+      body: `Access unlocked for ${teacherName || cleanTeacherId} for 30 days (₹${authoritativePlan.amountInr}).`
+    })
+  ]);
+
   const status = getTeacherAccessStatus(pass, nowMs);
   return res.json({ success: true, pass, passes: updatedPasses, status });
 });
@@ -2652,6 +2841,7 @@ app.post('/api/teachers/applications', async (req: Request, res: Response) => {
 
   teacherApplications.set(record.id, record);
   savePersistedTeacherApplications();
+  void upsertTeacherApplicationInDb(record).catch(() => {});
 
   const bearerToken = extractBearerToken(req);
   const emailDelivery = await dispatchTeacherApplicationEmail({
@@ -2739,8 +2929,10 @@ app.post('/api/teachers/bookings', (req: Request, res: Response) => {
   };
 
   teacherBookings.set(normalizedBooking.id, normalizedBooking);
+  void upsertTeacherBookingInDb(normalizedBooking).catch(() => {});
   if (classroomRoom && classroomRoom.id) {
     customRooms.set(classroomRoom.id, classroomRoom);
+    void upsertRoomInDb(classroomRoom).catch(() => {});
   }
 
   broadcastToAllSockets({
@@ -2793,6 +2985,7 @@ app.post('/api/rooms', (req: Request, res: Response) => {
     });
   }
   customRooms.set(room.id, room);
+  void upsertRoomInDb(room).catch(() => {});
   return res.json({ success: true, room });
 });
 
@@ -2801,8 +2994,8 @@ app.get('/api/rooms/:roomId', (req: Request, res: Response) => {
   return res.json({ room: matched });
 });
 
-// 7. GET /api/rooms/:roomId/messages - Get persistent room chat history
-app.get('/api/rooms/:roomId/messages', (req: Request, res: Response) => {
+// 7. GET /api/rooms/:roomId/messages - Get persistent room chat history (with DB pagination fallback)
+app.get('/api/rooms/:roomId/messages', async (req: Request, res: Response) => {
   const { roomId } = req.params;
   const userId = String(req.query.userId || '').trim();
   const userEmail = String(req.query.email || req.query.userEmail || '').trim();
@@ -2815,7 +3008,26 @@ app.get('/api/rooms/:roomId/messages', (req: Request, res: Response) => {
       teacherId: access.teacherId
     });
   }
-  const messages = roomChatHistory.get(roomId) || [];
+  const limit = Math.min(250, Math.max(1, Number(req.query.limit) || 100));
+  const beforeTs = req.query.before ? Number(req.query.before) : undefined;
+  let messages = roomChatHistory.get(roomId) || [];
+  if (messages.length === 0 || beforeTs) {
+    try {
+      const dbMessages = await listRoomMessagesPaginated({
+        roomId,
+        limit,
+        beforeTimestamp: beforeTs
+      });
+      if (dbMessages.length > 0) {
+        if (!beforeTs) {
+          roomChatHistory.set(roomId, dbMessages);
+        }
+        messages = dbMessages;
+      }
+    } catch {
+      // Fall back to in-memory history safely
+    }
+  }
   return res.json({ messages });
 });
 
@@ -2842,6 +3054,16 @@ app.post('/api/rooms/:roomId/messages', (req: Request, res: Response) => {
 
   const isNew = addRoomChatMessage(roomId, message);
   if (isNew) {
+    void insertMessageInDb({
+      id: String(message.id),
+      roomId,
+      senderId: String(message.senderId || effectiveUserId || 'anonymous'),
+      senderName: sanitizePlainText(message.senderName || 'Participant', 120),
+      senderAvatarUrl: typeof message.senderAvatarUrl === 'string' ? message.senderAvatarUrl : null,
+      content: sanitizePlainText(message.text || message.content || '', 4000),
+      messageType: typeof message.type === 'string' ? message.type : 'text',
+      clientMessageId: typeof message.clientMessageId === 'string' ? message.clientMessageId : null
+    }).catch(() => {});
     broadcastToRoom(
       roomId,
       {
@@ -2929,12 +3151,36 @@ async function startServer() {
   const server = http.createServer(app);
 
   // Initialize real-time WebSocket server for zero-latency WebRTC and Presence
-  const wss = new WebSocketServer({ server });
+  const wss = new WebSocketServer({
+    server,
+    maxPayload: runtimeConfig.ws.maxPayloadBytes
+  });
   globalWssRef = wss;
 
-  // Server-level WebSocket heartbeat to prevent idle proxy disconnects during long calls
+  // Bridge cross-instance events over Redis Pub/Sub (safe no-op fallback when REDIS_URL is unset)
+  void realtimeBroker.startListening((envelope) => {
+    if (envelope.kind === 'room_broadcast') {
+      deliverLocalToRoom(envelope.roomId, envelope.payload, undefined, envelope.excludePeerId);
+    } else if (envelope.kind === 'direct_peer') {
+      deliverLocalToTargetPeer(envelope.targetId, envelope.payload);
+    } else if (envelope.kind === 'global_broadcast') {
+      sendLocalToAllSockets(envelope.payload);
+    }
+  });
+
+  // Track liveness so dead/half-open proxy sockets are cleanly terminated
+  const socketAliveMap = new WeakMap<WebSocket, boolean>();
+
+  // Server-level WebSocket heartbeat to prevent idle proxy disconnects & reap zombie sockets
   const wsHeartbeat = setInterval(() => {
     wss.clients.forEach((client) => {
+      if (socketAliveMap.get(client) === false) {
+        try {
+          client.terminate();
+        } catch {}
+        return;
+      }
+      socketAliveMap.set(client, false);
       if (client.readyState === WebSocket.OPEN) {
         try {
           client.ping();
@@ -2943,11 +3189,17 @@ async function startServer() {
         }
       }
     });
-  }, 25000);
+  }, runtimeConfig.ws.heartbeatMs);
 
   wss.on('close', () => clearInterval(wsHeartbeat));
 
   wss.on('connection', (ws: WebSocket, req) => {
+    socketAliveMap.set(ws, true);
+    ws.on('pong', () => {
+      socketAliveMap.set(ws, true);
+    });
+    const socketKey = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
     let clientUserId: string | null = null;
     let clientUserEmail: string | null = null;
     let clientPeerId: string | null = null;
@@ -2970,6 +3222,12 @@ async function startServer() {
 
     ws.on('message', (data) => {
       try {
+        if (!realtimeBroker.allowSocketMessage(socketKey, runtimeConfig.rateLimits.wsMessagesPer10s)) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'rate-limited', error: 'Slow down: message rate limit exceeded.' }));
+          }
+          return;
+        }
         const payload = JSON.parse(data.toString());
         const { type } = payload;
 
@@ -3384,8 +3642,24 @@ async function startServer() {
                 );
                 break;
               }
-              const isNew = addRoomChatMessage(roomId, message);
+              const dedupKey = message.clientMessageId
+                ? `${roomId}:${effectiveUserId}:${String(message.clientMessageId)}`
+                : `${roomId}:${String(message.id)}`;
+              const isDup = realtimeBroker.isDuplicateMessage(dedupKey);
+              const isNew = !isDup && addRoomChatMessage(roomId, message);
               if (isNew) {
+                void insertMessageInDb({
+                  id: String(message.id),
+                  roomId,
+                  senderId: String(message.senderId || effectiveUserId || 'anonymous'),
+                  senderName: sanitizePlainText(message.senderName || 'Participant', 120),
+                  senderAvatarUrl:
+                    typeof message.senderAvatarUrl === 'string' ? message.senderAvatarUrl : null,
+                  content: sanitizePlainText(message.text || message.content || '', 4000),
+                  messageType: typeof message.type === 'string' ? message.type : 'text',
+                  clientMessageId:
+                    typeof message.clientMessageId === 'string' ? message.clientMessageId : null
+                }).catch(() => {});
                 broadcastToRoom(
                   roomId,
                   {
@@ -3395,6 +3669,17 @@ async function startServer() {
                   },
                   ws,
                   clientPeerId || message.senderId
+                );
+              }
+              if (ws.readyState === WebSocket.OPEN && message.clientMessageId) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'message-ack',
+                    roomId,
+                    messageId: message.id,
+                    clientMessageId: message.clientMessageId,
+                    deduplicated: !isNew
+                  })
                 );
               }
             }
@@ -3525,11 +3810,189 @@ async function startServer() {
       }
 
       socketUsers.delete(ws);
+      realtimeBroker.clearSocketState(socketKey);
     });
   });
 
+  // Health & Cloud Run probes
   app.get('/api/health', (_req: Request, res: Response) => {
     res.status(200).json({ ok: true, status: 'ready' });
+  });
+
+  app.get('/api/health/live', (_req: Request, res: Response) => {
+    res.status(200).json({
+      ok: true,
+      status: 'alive',
+      instanceId: runtimeConfig.instanceId,
+      uptimeSeconds: Math.floor(process.uptime())
+    });
+  });
+
+  app.get('/api/health/ready', async (_req: Request, res: Response) => {
+    const dbCheck = await checkDatabaseReadiness(2500);
+    const redisStatus = redisService.getStatus();
+    const poolMetrics = getPoolMetrics();
+    const ready = dbCheck.ok || !poolMetrics.configured;
+    return res.status(ready ? 200 : 503).json({
+      ok: ready,
+      status: ready ? 'ready' : 'degraded',
+      instanceId: runtimeConfig.instanceId,
+      database: {
+        ok: dbCheck.ok,
+        latencyMs: dbCheck.latencyMs,
+        pool: poolMetrics,
+        ...(dbCheck.error ? { error: dbCheck.error } : {})
+      },
+      redis: redisStatus,
+      storage: {
+        configured: objectStorage.isConfigured(),
+        provider: objectStorage.isConfigured() ? 'gcs' : 'local-inline-fallback'
+      },
+      realtime: {
+        connectedSockets: wss.clients.size,
+        activeRooms: roomSockets.size,
+        activeUsers: activeUsers.size
+      },
+      ai: {
+        configured: runtimeConfig.geminiConfigured
+      }
+    });
+  });
+
+  // WebRTC ICE/TURN server discovery
+  app.get('/api/webrtc/ice-servers', (_req: Request, res: Response) => {
+    return res.json(buildIceServersConfig(runtimeConfig));
+  });
+
+  // Subscriptions & payment plans (provider-independent)
+  app.get('/api/subscriptions/plans', async (_req: Request, res: Response) => {
+    try {
+      const dbPlans = await listActiveSubscriptionPlans();
+      if (dbPlans.length > 0) {
+        return res.json({ plans: dbPlans });
+      }
+    } catch {
+      // Fallback to authoritative code definitions
+    }
+    return res.json({
+      plans: [
+        resolveAuthoritativeTeacherPlan('default'),
+        resolveAuthoritativeTeacherPlan('teacher_de_hannah')
+      ]
+    });
+  });
+
+  app.get('/api/subscriptions/me', async (req: Request, res: Response) => {
+    const userId = String(req.query.userId || '').trim();
+    const email = String(req.query.email || '').trim().toLowerCase();
+    if (!userId && !email) {
+      return res.status(400).json({ error: 'userId or email query parameter is required.' });
+    }
+    try {
+      const rows = await listUserSubscriptionsFromDb(userId || email, email || undefined);
+      return res.json({ subscriptions: rows });
+    } catch (err) {
+      const classified = classifyDbError(err);
+      return res.status(classified.status).json({ error: classified.userMessage });
+    }
+  });
+
+  app.post('/api/webhooks/payments', (req: Request, res: Response) => {
+    const rawBody = Buffer.isBuffer(req.body)
+      ? req.body.toString('utf8')
+      : JSON.stringify(req.body || {});
+    const signatureHeader =
+      typeof req.headers['x-webhook-signature'] === 'string'
+        ? req.headers['x-webhook-signature']
+        : undefined;
+    const verified = verifyPaymentWebhook({
+      rawBody,
+      signatureHeader,
+      secret: runtimeConfig.paymentWebhookSecret
+    });
+    if (!verified.ok) {
+      return res.status(verified.status).json({ error: verified.error });
+    }
+    logStructured('INFO', 'payment_webhook_verified', {
+      event: verified.event,
+      status: verified.status
+    });
+    return res.json({ received: true, event: verified.event });
+  });
+
+  // Notifications & moderation reports
+  app.get('/api/notifications', async (req: Request, res: Response) => {
+    const userId = String(req.query.userId || '').trim();
+    if (!userId) return res.status(400).json({ error: 'userId is required.' });
+    try {
+      const items = await listUserNotifications(userId, Number(req.query.limit) || 50);
+      return res.json({ notifications: items });
+    } catch (err) {
+      const classified = classifyDbError(err);
+      return res.status(classified.status).json({ error: classified.userMessage });
+    }
+  });
+
+  app.patch('/api/notifications/:id/read', async (req: Request, res: Response) => {
+    const userId = String(req.body?.userId || '').trim();
+    if (!userId) return res.status(400).json({ error: 'userId is required.' });
+    try {
+      const updated = await markNotificationRead(req.params.id, userId);
+      return res.json({ success: updated });
+    } catch (err) {
+      const classified = classifyDbError(err);
+      return res.status(classified.status).json({ error: classified.userMessage });
+    }
+  });
+
+  app.post('/api/moderation/reports', async (req: Request, res: Response) => {
+    const reporterUserId = sanitizePlainText(req.body?.reporterUserId, 120);
+    const targetType = sanitizePlainText(req.body?.targetType, 40);
+    const targetId = sanitizePlainText(req.body?.targetId, 160);
+    const reason = sanitizePlainText(req.body?.reason, 200);
+    const details = sanitizePlainText(req.body?.details, 1500);
+    if (!reporterUserId || !targetType || !targetId || !reason) {
+      return res.status(400).json({ error: 'reporterUserId, targetType, targetId, and reason are required.' });
+    }
+    try {
+      const report = await createModerationReportInDb({
+        id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        reporterUserId,
+        targetType,
+        targetId,
+        reason,
+        details: details || undefined
+      });
+      return res.status(201).json({ success: true, report });
+    } catch (err) {
+      const classified = classifyDbError(err);
+      return res.status(classified.status).json({ error: classified.userMessage });
+    }
+  });
+
+  app.post('/api/storage/upload-policy', (req: Request, res: Response) => {
+    const ownerId = sanitizePlainText(req.body?.ownerId || 'anon', 80);
+    const mimeType = sanitizePlainText(req.body?.mimeType || 'image/jpeg', 64);
+    const folderRaw = String(req.body?.folder || 'avatars');
+    const folder =
+      folderRaw === 'attachments' || folderRaw === 'teacher-docs' ? folderRaw : 'avatars';
+    return res.json(objectStorage.getUploadPolicy({ folder, ownerId, mimeType }));
+  });
+
+  // Centralized error boundary for malformed JSON / unexpected Express errors
+  app.use('/api', (err: any, _req: Request, res: Response, _next: any) => {
+    if (err?.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'Request payload exceeds maximum allowed size.' });
+    }
+    if (err instanceof SyntaxError && 'body' in err) {
+      return res.status(400).json({ error: 'Malformed JSON request body.' });
+    }
+    const classified = classifyDbError(err);
+    logStructured('ERROR', 'unhandled_api_error', {
+      code: classified.code,
+      status: classified.status
+    });
+    return res.status(classified.status).json({ error: classified.userMessage });
   });
 
   const sendApkDownload = (_req: Request, res: Response) => {
@@ -3593,11 +4056,90 @@ async function startServer() {
 
   const actualPort = await determinePort();
   server.listen(actualPort, '0.0.0.0', () => {
-    console.log(`[LernWelt Server] Running on http://localhost:${actualPort} with WebSocket WebRTC signaling`);
+    logStructured('INFO', 'server_started', {
+      port: actualPort,
+      instanceId: runtimeConfig.instanceId,
+      nodeEnv: runtimeConfig.nodeEnv,
+      redisMode: redisService.getStatus().mode,
+      gcsConfigured: objectStorage.isConfigured()
+    });
+
+    // Non-blocking background hydration from PostgreSQL so cold starts remain fast
+    void Promise.allSettled([
+      ensureDefaultSubscriptionPlans(),
+      listRoomsFromDb(200).then((rows) => {
+        for (const r of rows) {
+          if (r && typeof r.id === 'string' && !customRooms.has(r.id)) {
+            customRooms.set(r.id, r);
+          }
+        }
+      }),
+      listTeacherPassesFromDb(1000).then((rows) => {
+        for (const { ownerKey, pass } of rows) {
+          const current = teacherAccessPasses.get(ownerKey) || [];
+          teacherAccessPasses.set(ownerKey, upsertTeacherAccessPass(current, pass));
+        }
+      }),
+      listTeacherApplicationsFromDb(200).then((rows) => {
+        for (const appRecord of rows) {
+          if (appRecord?.id && !teacherApplications.has(appRecord.id)) {
+            teacherApplications.set(appRecord.id, appRecord);
+          }
+        }
+      }),
+      listTeacherBookingsFromDb(500).then((rows) => {
+        for (const b of rows) {
+          if (b && typeof b.id === 'string' && !teacherBookings.has(b.id)) {
+            teacherBookings.set(b.id, b);
+          }
+        }
+      })
+    ]);
+  });
+
+  // Graceful Cloud Run shutdown lifecycle (SIGTERM / SIGINT)
+  let shuttingDown = false;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logStructured('INFO', 'graceful_shutdown_started', { signal });
+
+    clearInterval(wsHeartbeat);
+    wss.clients.forEach((client) => {
+      try {
+        client.close(1001, 'Server shutting down');
+      } catch {}
+    });
+
+    const forceExitTimer = setTimeout(() => {
+      logStructured('WARNING', 'graceful_shutdown_timeout_forced_exit', { signal });
+      process.exit(1);
+    }, 8000);
+    forceExitTimer.unref?.();
+
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    await Promise.allSettled([
+      redisService.close(),
+      closeDatabasePool()
+    ]);
+    clearTimeout(forceExitTimer);
+    logStructured('INFO', 'graceful_shutdown_complete', { signal });
+    process.exit(0);
+  };
+
+  process.once('SIGTERM', () => {
+    void shutdown('SIGTERM');
+  });
+  process.once('SIGINT', () => {
+    void shutdown('SIGINT');
   });
 }
 
 startServer().catch(err => {
-  console.error('[LernWelt Server] Startup failure:', err);
+  logStructured('ERROR', 'server_startup_failure', {
+    reason: err instanceof Error ? err.message : 'unknown'
+  });
   process.exit(1);
 });

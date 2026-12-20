@@ -1,12 +1,6 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-
-const firebaseConfigPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-const firebaseConfig = fs.existsSync(firebaseConfigPath)
-  ? JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf8'))
-  : {};
+import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' };
 
 if (!getApps().length) {
   initializeApp({
@@ -15,3 +9,4 @@ if (!getApps().length) {
 }
 
 export const adminAuth = getAuth();
+export const firebaseProjectId = firebaseConfig.projectId || process.env.GOOGLE_CLOUD_PROJECT || '';
