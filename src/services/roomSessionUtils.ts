@@ -492,12 +492,17 @@ export function filterDirectoryRooms(
       return false;
     }
 
+    const roomCode = getSixDigitRoomCode(room.id).toLowerCase();
+    const cleanedSearch = normalizedSearch.replace(/^#+/, '');
+
     const matchesSearch =
       !normalizedSearch ||
       room.title.toLowerCase().includes(normalizedSearch) ||
       room.languageName.toLowerCase().includes(normalizedSearch) ||
       room.currentTopic.toLowerCase().includes(normalizedSearch) ||
-      room.host.name.toLowerCase().includes(normalizedSearch);
+      room.host.name.toLowerCase().includes(normalizedSearch) ||
+      room.id.toLowerCase().includes(cleanedSearch) ||
+      roomCode.includes(cleanedSearch);
 
     const matchesLang =
       normalizedLang === 'all' ||
@@ -643,16 +648,37 @@ export function selectPreferredPeerStreamSource(params: {
  * Generates a unique 6-digit numeric room code (e.g. 482917)
  * for instant calls and custom rooms so partners can reliably join by code.
  */
-export function generateUniqueRoomCode(): string {
-  if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
-    const arr = new Uint32Array(1);
-    globalThis.crypto.getRandomValues(arr);
-    return String(100000 + (arr[0] % 900000));
+export function generateUniqueRoomCode(
+  existingCodes?: ReadonlyArray<string> | ReadonlySet<string>
+): string {
+  const taken = new Set<string>();
+  if (existingCodes) {
+    for (const raw of existingCodes) {
+      const normalized = normalizeRoomJoinInput(raw);
+      if (normalized) {
+        taken.add(normalized.toLowerCase());
+        taken.add(getSixDigitRoomCode(normalized));
+      }
+    }
   }
 
-  const timeSeed = Date.now() % 900000;
-  const randOffset = Math.floor(Math.random() * 900000);
-  return String(100000 + ((timeSeed + randOffset) % 900000));
+  for (let attempt = 0; attempt < 120; attempt++) {
+    let candidate: string;
+    if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+      const arr = new Uint32Array(1);
+      globalThis.crypto.getRandomValues(arr);
+      candidate = String(100000 + (arr[0] % 900000));
+    } else {
+      const timeSeed = (Date.now() + attempt * 9973) % 900000;
+      const randOffset = Math.floor(Math.random() * 900000);
+      candidate = String(100000 + ((timeSeed + randOffset) % 900000));
+    }
+    if (!taken.has(candidate)) {
+      return candidate;
+    }
+  }
+
+  return String(100000 + (Date.now() % 900000));
 }
 
 /**
@@ -1000,3 +1026,29 @@ export function upsertVideoReaction(
   return [...others, ...trimmedSameSender];
 }
 
+export type HostModerationAction = 'mute' | 'unmute' | 'remove';
+
+/**
+ * Checks whether the given userId is the authoritative creator/host of a room.
+ * Handles explicit createdByUserId, direct host.id match, and the 'host_<userId>'
+ * prefix used when creating community rooms from the directory modal.
+ */
+export function isUserRoomHost(
+  room: { host?: { id?: string | null } | null; createdByUserId?: string | null } | null | undefined,
+  userId?: string | null
+): boolean {
+  if (!room || !userId) return false;
+  const uid = String(userId).trim();
+  if (!uid) return false;
+
+  if (room.createdByUserId && String(room.createdByUserId).trim() === uid) {
+    return true;
+  }
+
+  const hostId = room.host?.id ? String(room.host.id).trim() : '';
+  if (!hostId || hostId === 'host_live_room') {
+    return false;
+  }
+
+  return hostId === uid || hostId === `host_${uid}`;
+}

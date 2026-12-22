@@ -6,6 +6,7 @@ import path from 'path';
 import fs from 'fs';
 import net from 'node:net';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { analyzeTextWithRules } from '../services/aiService';
@@ -29,10 +30,15 @@ import {
   RandomMatchResult
 } from '../services/randomConnectLogic';
 import {
+  HostModerationAction,
   filterDirectoryVisibleRooms,
   findRoomByCode,
+  generateUniqueRoomCode,
+  getSixDigitRoomCode,
+  isUserRoomHost,
   normalizeRoomJoinInput
 } from '../services/roomSessionUtils';
+import { LANGUAGE_ROOMS } from '../data/mockData';
 import {
   OtpPurpose,
   buildOtpEmailPayload,
@@ -215,6 +221,105 @@ app.use(requestTracingMiddleware);
 app.use(metricsCollectionMiddleware);
 app.use(createSecurityHeadersMiddleware(runtimeConfig.isProduction));
 app.use(createCorsMiddleware(runtimeConfig.corsAllowedOrigins, runtimeConfig.isProduction));
+
+// Lightweight gzip compression using built-in zlib (skips SSE streams, WebSocket upgrades, and binary assets)
+const COMPRESSIBLE_CONTENT_TYPE_RE = /^(text\/|application\/(javascript|x-javascript|json|xml|rss\+xml|manifest\+json)|image\/svg\+xml)/i;
+app.use((req, res, next) => {
+  const acceptEncoding = req.headers['accept-encoding'];
+  if (
+    req.method === 'HEAD' ||
+    req.headers.upgrade ||
+    typeof acceptEncoding !== 'string' ||
+    !acceptEncoding.includes('gzip') ||
+    req.path.endsWith('/stream')
+  ) {
+    return next();
+  }
+
+  let gzipStream: zlib.Gzip | null = null;
+  let compressionDecided = false;
+  let shouldCompress = false;
+
+  const origWrite = res.write.bind(res);
+  const origEnd = res.end.bind(res);
+  const origWriteHead = res.writeHead.bind(res);
+
+  const decideCompression = () => {
+    if (compressionDecided) return shouldCompress;
+    compressionDecided = true;
+    const alreadyEncoded = res.getHeader('Content-Encoding');
+    const contentType = String(res.getHeader('Content-Type') || '');
+    const isSse = contentType.toLowerCase().includes('text/event-stream');
+    const status = res.statusCode || 200;
+    const contentLengthHeader = Number(res.getHeader('Content-Length') || 0);
+    const tooSmall = contentLengthHeader > 0 && contentLengthHeader < 1024;
+    if (
+      !alreadyEncoded &&
+      !isSse &&
+      status >= 200 &&
+      status < 300 &&
+      status !== 204 &&
+      !tooSmall &&
+      COMPRESSIBLE_CONTENT_TYPE_RE.test(contentType)
+    ) {
+      shouldCompress = true;
+      res.setHeader('Content-Encoding', 'gzip');
+      res.append('Vary', 'Accept-Encoding');
+      res.removeHeader('Content-Length');
+      gzipStream = zlib.createGzip({ level: 6 });
+      gzipStream.on('data', (chunk) => origWrite(chunk));
+      gzipStream.on('end', () => origEnd());
+      gzipStream.on('error', () => {
+        try { origEnd(); } catch {}
+      });
+      res.once('close', () => {
+        if (gzipStream && !gzipStream.destroyed) gzipStream.destroy();
+      });
+    }
+    return shouldCompress;
+  };
+
+  res.writeHead = ((statusCode: number, ...args: any[]) => {
+    res.statusCode = statusCode;
+    const maybeHeaders = args.length === 1 ? args[0] : args[1];
+    if (maybeHeaders && typeof maybeHeaders === 'object') {
+      for (const [k, v] of Object.entries(maybeHeaders)) {
+        if (v !== undefined) res.setHeader(k, v as any);
+      }
+    }
+    decideCompression();
+    return origWriteHead(statusCode, ...(typeof args[0] === 'string' ? [args[0]] : []));
+  }) as typeof res.writeHead;
+
+  res.write = ((chunk: any, encoding?: any, cb?: any) => {
+    if (decideCompression() && gzipStream) {
+      return gzipStream.write(chunk, encoding, cb);
+    }
+    return origWrite(chunk, encoding, cb);
+  }) as typeof res.write;
+
+  res.end = ((chunk?: any, encoding?: any, cb?: any) => {
+    if (typeof chunk === 'function') {
+      cb = chunk;
+      chunk = undefined;
+      encoding = undefined;
+    } else if (typeof encoding === 'function') {
+      cb = encoding;
+      encoding = undefined;
+    }
+    if (decideCompression() && gzipStream) {
+      if (chunk !== undefined) {
+        gzipStream.write(chunk, encoding);
+      }
+      if (cb) gzipStream.once('end', cb);
+      gzipStream.end();
+      return res;
+    }
+    return origEnd(chunk, encoding, cb);
+  }) as typeof res.end;
+
+  next();
+});
 
 // Route-scoped body limits: 15mb only for photo/audio upload endpoints; 1mb default everywhere else
 app.use(
@@ -2592,6 +2697,159 @@ function broadcastToRoom(roomId: string, payload: any, excludeWs?: WebSocket, ex
   });
 }
 
+function resolveAuthoritativeRoomMeta(roomId: string): any | null {
+  const customMatch = findRoomByCode(Array.from(customRooms.values()), roomId);
+  if (customMatch) return customMatch;
+  return findRoomByCode(LANGUAGE_ROOMS, roomId) || null;
+}
+
+function isHostModerationAction(value: unknown): value is HostModerationAction {
+  return value === 'mute' || value === 'unmute' || value === 'remove';
+}
+
+function executeHostModeration(params: {
+  roomId: string;
+  actorUserId: string;
+  actorPeerId?: string;
+  actorName?: string;
+  targetPeerId: string;
+  targetUserId?: string;
+  action: HostModerationAction;
+}): { ok: true } | { ok: false; status: number; error: string } {
+  const cleanRoomId = normalizeRoomJoinInput(params.roomId) || params.roomId.trim();
+  const matchedRoom = resolveAuthoritativeRoomMeta(cleanRoomId);
+  const effectiveRoomId = matchedRoom?.id || cleanRoomId;
+
+  if (!matchedRoom || !isUserRoomHost(matchedRoom, params.actorUserId)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Only the room host can perform this action.'
+    };
+  }
+
+  const targetPeerId = params.targetPeerId.trim();
+  const targetUserId = params.targetUserId?.trim() || '';
+  if (!targetPeerId) {
+    return { ok: false, status: 400, error: 'targetPeerId is required.' };
+  }
+
+  if (
+    (params.actorPeerId && targetPeerId === params.actorPeerId) ||
+    (targetUserId && targetUserId === params.actorUserId) ||
+    targetPeerId === params.actorUserId ||
+    targetPeerId.startsWith(`${params.actorUserId}__`)
+  ) {
+    return { ok: false, status: 400, error: 'You cannot moderate yourself.' };
+  }
+
+  const byHostName = params.actorName || matchedRoom.host?.name || 'Host';
+  const roomSet = roomSockets.get(effectiveRoomId);
+  const matchedSockets: Array<{ sock: WebSocket; info: RoomPeerSocketInfo }> = [];
+
+  if (roomSet) {
+    roomSet.forEach(sock => {
+      const info = socketUsers.get(sock);
+      if (!info) return;
+      if (info.peerId === targetPeerId || (targetUserId && info.userId === targetUserId)) {
+        matchedSockets.push({ sock, info });
+      }
+    });
+  }
+
+  const primaryInfo = matchedSockets[0]?.info || null;
+  const resolvedTargetPeerId = primaryInfo?.peerId || targetPeerId;
+  const resolvedTargetUserId = primaryInfo?.userId || targetUserId || undefined;
+
+  if (params.action === 'mute' || params.action === 'unmute') {
+    const isMuted = params.action === 'mute';
+    const nextMicActive = !isMuted;
+
+    matchedSockets.forEach(({ info }) => {
+      info.isMicActive = nextMicActive;
+    });
+
+    const hostMutedPayload = {
+      type: 'host-muted',
+      roomId: effectiveRoomId,
+      targetPeerId: resolvedTargetPeerId,
+      targetUserId: resolvedTargetUserId,
+      muted: isMuted,
+      byHostName
+    };
+
+    let deliveredDirect = false;
+    matchedSockets.forEach(({ sock }) => {
+      if (sock.readyState === WebSocket.OPEN) {
+        try {
+          sock.send(JSON.stringify(hostMutedPayload));
+          deliveredDirect = true;
+        } catch {
+          // Ignore transient send errors
+        }
+      }
+    });
+    if (!deliveredDirect) {
+      sendToTargetPeer(resolvedTargetPeerId, hostMutedPayload);
+    }
+
+    // Broadcast updated media-state to everyone in the room (including host)
+    broadcastToRoom(effectiveRoomId, {
+      type: 'media-state',
+      roomId: effectiveRoomId,
+      senderId: resolvedTargetPeerId,
+      senderName: primaryInfo?.name,
+      senderAvatar: primaryInfo?.avatarUrl,
+      isCameraActive: Boolean(primaryInfo?.isCameraActive),
+      isMicActive: nextMicActive,
+      isScreenSharing: Boolean(primaryInfo?.isScreenSharing),
+      moderatedByHost: true
+    });
+
+    return { ok: true };
+  }
+
+  // action === 'remove'
+  const removedPayload = {
+    type: 'host-removed',
+    roomId: effectiveRoomId,
+    targetPeerId: resolvedTargetPeerId,
+    targetUserId: resolvedTargetUserId,
+    byHostName,
+    reason: 'You were removed from the room by the host.'
+  };
+
+  let deliveredRemoval = false;
+  matchedSockets.forEach(({ sock, info }) => {
+    if (sock.readyState === WebSocket.OPEN) {
+      try {
+        sock.send(JSON.stringify(removedPayload));
+        deliveredRemoval = true;
+      } catch {
+        // Ignore transient send errors
+      }
+    }
+    roomSet?.delete(sock);
+    info.roomId = '';
+    const userRecord = activeUsers.get(info.userId);
+    if (userRecord && userRecord.currentRoomId === effectiveRoomId) {
+      userRecord.currentRoomId = null;
+    }
+  });
+  if (!deliveredRemoval) {
+    sendToTargetPeer(resolvedTargetPeerId, removedPayload);
+  }
+
+  broadcastToRoom(effectiveRoomId, {
+    type: 'peer-left',
+    roomId: effectiveRoomId,
+    peerId: resolvedTargetPeerId,
+    removedByHost: true
+  });
+
+  return { ok: true };
+}
+
 /**
  * Idempotently appends a chat message to room history.
  * Returns true ONLY if this is a brand-new message ID so dual-channel
@@ -3173,13 +3431,74 @@ app.post('/api/rooms', (req: Request, res: Response) => {
       teacherId: access.teacherId
     });
   }
-  customRooms.set(room.id, room);
-  void upsertRoomInDb(room).catch(() => {});
-  return res.json({ success: true, room });
+
+  let savedRoom = { ...room };
+  let reassignedCode = false;
+  const isProtectedBuiltin = LANGUAGE_ROOMS.some((r) => r.id === room.id);
+  const isTeacherRoom =
+    room.roomKind === 'teacher-classroom' || String(room.id).startsWith('teacher-room-');
+
+  if (!isProtectedBuiltin && !isTeacherRoom) {
+    const allRooms = [...LANGUAGE_ROOMS, ...Array.from(customRooms.values())];
+    const requestedSixDigit = getSixDigitRoomCode(String(room.id));
+    const existingById = customRooms.get(String(room.id));
+    const existingSameSixDigit = allRooms.find(
+      (r) => r.id !== room.id && getSixDigitRoomCode(r.id) === requestedSixDigit
+    );
+    const collidesWithDifferentHost =
+      existingById &&
+      existingById.host?.id &&
+      room.host?.id &&
+      existingById.host.id !== room.host.id;
+
+    if (collidesWithDifferentHost || existingSameSixDigit) {
+      const usedCodes = new Set<string>([
+        ...allRooms.map((r) => r.id),
+        ...Array.from(roomSockets.keys())
+      ]);
+      const uniqueCode = generateUniqueRoomCode(usedCodes);
+      savedRoom = {
+        ...room,
+        id: uniqueCode,
+        title:
+          typeof room.title === 'string' && room.title.includes(String(room.id))
+            ? room.title.replace(String(room.id), uniqueCode)
+            : room.title
+      };
+      reassignedCode = true;
+    }
+  }
+
+  customRooms.set(savedRoom.id, savedRoom);
+  void upsertRoomInDb(savedRoom).catch(() => {});
+  return res.json({ success: true, room: savedRoom, reassignedCode });
 });
 
-app.get('/api/rooms/:roomId', (req: Request, res: Response) => {
-  const matched = findRoomByCode(Array.from(customRooms.values()), req.params.roomId);
+app.get('/api/rooms/:roomId', async (req: Request, res: Response) => {
+  const rawRoomId = req.params.roomId;
+  const knownRooms = [...Array.from(customRooms.values()), ...LANGUAGE_ROOMS];
+  let matched = findRoomByCode(knownRooms, rawRoomId);
+
+  if (!matched) {
+    try {
+      const dbRooms = await listRoomsFromDb(200);
+      for (const dbRoom of dbRooms) {
+        if (dbRoom && typeof dbRoom.id === 'string' && !customRooms.has(dbRoom.id)) {
+          customRooms.set(dbRoom.id, dbRoom);
+        }
+      }
+      matched = findRoomByCode(
+        [...Array.from(customRooms.values()), ...LANGUAGE_ROOMS],
+        rawRoomId
+      );
+    } catch {
+      // Proceed to 404 response if DB lookup is unavailable
+    }
+  }
+
+  if (!matched) {
+    return res.status(404).json({ room: null, error: 'Room does not exist.' });
+  }
   return res.json({ room: matched });
 });
 
@@ -3315,6 +3634,27 @@ app.post('/api/webrtc/signal', (req: Request, res: Response) => {
     return res.json({ success: true });
   }
 
+  if (signal.type === 'host-moderation') {
+    if (!signal.roomId || !isHostModerationAction(signal.action) || !signal.targetPeerId) {
+      return res.status(400).json({ error: 'roomId, targetPeerId, and valid action are required' });
+    }
+    const effectiveUserId = String(
+      signal.userId || (typeof signal.senderId === 'string' ? signal.senderId.split('__')[0] : '')
+    ).trim();
+    const outcome = executeHostModeration({
+      roomId: String(signal.roomId),
+      actorUserId: effectiveUserId,
+      actorPeerId: String(signal.senderId || ''),
+      targetPeerId: String(signal.targetPeerId),
+      targetUserId: signal.targetUserId ? String(signal.targetUserId) : undefined,
+      action: signal.action
+    });
+    if (!outcome.ok) {
+      return res.status(outcome.status).json({ error: outcome.error });
+    }
+    return res.json({ success: true, action: signal.action });
+  }
+
   // Direct targeted WebRTC SDP/ICE signal -> deliver ONLY to targetId (never broadcast twice!)
   if (signal.targetId) {
     sendToTargetPeer(signal.targetId, signal);
@@ -3388,9 +3728,27 @@ async function startServer() {
   }, runtimeConfig.ws.heartbeatMs);
 
   wss.on('close', () => clearInterval(wsHeartbeat));
+  wss.on('error', (err) => {
+    logStructured('WARNING', 'websocket_server_error', {
+      reason: err instanceof Error ? err.message : 'unknown'
+    });
+  });
 
   wss.on('connection', (ws: WebSocket, req) => {
     socketAliveMap.set(ws, true);
+    ws.on('error', (err: NodeJS.ErrnoException & { code?: string }) => {
+      logStructured('WARNING', 'websocket_client_error', {
+        code: err?.code || 'unknown',
+        reason: err instanceof Error ? err.message : 'unknown'
+      });
+      try {
+        if (err?.code === 'WS_ERR_UNSUPPORTED_MESSAGE_LENGTH') {
+          ws.close(1009, 'Message too large');
+        } else {
+          ws.terminate();
+        }
+      } catch {}
+    });
     ws.on('pong', () => {
       socketAliveMap.set(ws, true);
     });
@@ -3438,13 +3796,19 @@ async function startServer() {
               const deviceType: 'mobile' | 'desktop' =
                 user.device || (req.headers['user-agent']?.includes('Mobile') ? 'mobile' : 'desktop');
 
+              const existingAvatar = activeUsers.get(user.id)?.avatarUrl;
+              const resolvedAvatar =
+                typeof user.avatarUrl === 'string' && user.avatarUrl.trim()
+                  ? user.avatarUrl
+                  : existingAvatar || DEFAULT_AVATAR;
+
               registerSocketUser(user.id, peerId ? effectivePeerId : undefined);
               socketUsers.set(ws, {
                 peerId: effectivePeerId,
                 userId: user.id,
                 roomId: clientRoomId,
                 name: user.name || 'Friend',
-                avatarUrl: user.avatarUrl || DEFAULT_AVATAR,
+                avatarUrl: resolvedAvatar,
                 device: deviceType,
                 isCameraActive: Boolean(payload.isCameraActive),
                 isMicActive: Boolean(payload.isMicActive),
@@ -3464,7 +3828,7 @@ async function startServer() {
               activeUsers.set(user.id, {
                 id: user.id,
                 name: user.name || 'Friend',
-                avatarUrl: user.avatarUrl || DEFAULT_AVATAR,
+                avatarUrl: resolvedAvatar,
                 country: user.country || 'Global',
                 nativeLanguage: user.nativeLanguage || 'English',
                 learningLanguage: user.targetLanguages?.[0]?.language || 'Spanish',
@@ -3545,8 +3909,14 @@ async function startServer() {
               }
             }
 
-            if (roomMeta && roomMeta.id && !findRoomByCode(Array.from(customRooms.values()), roomMeta.id)) {
+            if (
+              roomMeta &&
+              roomMeta.id &&
+              !LANGUAGE_ROOMS.some((r) => r.id.toLowerCase() === String(roomMeta.id).toLowerCase()) &&
+              !findRoomByCode(Array.from(customRooms.values()), roomMeta.id)
+            ) {
               customRooms.set(roomMeta.id, roomMeta);
+              void upsertRoomInDb(roomMeta).catch(() => {});
             }
 
             clientRoomId = roomId;
@@ -3572,12 +3942,18 @@ async function startServer() {
             });
             roomSet.add(ws);
 
+            const existingAvatar = activeUsers.get(user.id)?.avatarUrl;
+            const resolvedAvatar =
+              typeof user.avatarUrl === 'string' && user.avatarUrl.trim()
+                ? user.avatarUrl
+                : existingAvatar || DEFAULT_AVATAR;
+
             const myInfo: RoomPeerSocketInfo = {
               peerId: effectivePeerId,
               userId: user.id,
               roomId,
               name: user.name || 'Friend',
-              avatarUrl: user.avatarUrl || DEFAULT_AVATAR,
+              avatarUrl: resolvedAvatar,
               device: deviceType,
               isCameraActive: Boolean(isCameraActive),
               isMicActive: Boolean(isMicActive),
@@ -3717,6 +4093,9 @@ async function startServer() {
             } else {
               const targetRoom = roomId || clientRoomId;
               const set = targetRoom ? roomSockets.get(targetRoom) : undefined;
+              if (set && !set.has(ws)) {
+                break;
+              }
               const excluded = Array.isArray(excludePeerIds) ? new Set<string>(excludePeerIds) : null;
               if (set) {
                 const serialized = JSON.stringify(enrichedPayload);
@@ -3741,12 +4120,15 @@ async function startServer() {
           case 'media-state': {
             const { roomId, isCameraActive, isMicActive, isScreenSharing } = payload;
             const info = socketUsers.get(ws);
+            const targetRoom = roomId || clientRoomId;
+            if (targetRoom && roomSockets.get(targetRoom) && !roomSockets.get(targetRoom)!.has(ws)) {
+              break;
+            }
             if (info) {
               info.isCameraActive = Boolean(isCameraActive);
               info.isMicActive = Boolean(isMicActive);
               info.isScreenSharing = Boolean(isScreenSharing);
             }
-            const targetRoom = roomId || clientRoomId;
             if (targetRoom) {
               broadcastToRoom(
                 targetRoom,
@@ -3757,6 +4139,53 @@ async function startServer() {
                 },
                 ws,
                 clientPeerId || undefined
+              );
+            }
+            break;
+          }
+
+          case 'host-moderation': {
+            const { roomId, targetPeerId, targetUserId, action } = payload;
+            const targetRoom = String(roomId || clientRoomId || '').trim();
+            if (!targetRoom || !isHostModerationAction(action) || !targetPeerId) {
+              ws.send(
+                JSON.stringify({
+                  type: 'moderation-error',
+                  roomId: targetRoom,
+                  action,
+                  error: 'Invalid moderation request.'
+                })
+              );
+              break;
+            }
+            const sockInfo = socketUsers.get(ws);
+            const actorUserId = String(clientUserId || sockInfo?.userId || payload.userId || '').trim();
+            const outcome = executeHostModeration({
+              roomId: targetRoom,
+              actorUserId,
+              actorPeerId: clientPeerId || sockInfo?.peerId || undefined,
+              actorName: sockInfo?.name || undefined,
+              targetPeerId: String(targetPeerId),
+              targetUserId: targetUserId ? String(targetUserId) : undefined,
+              action
+            });
+            if (!outcome.ok) {
+              ws.send(
+                JSON.stringify({
+                  type: 'moderation-error',
+                  roomId: targetRoom,
+                  action,
+                  error: outcome.error
+                })
+              );
+            } else {
+              ws.send(
+                JSON.stringify({
+                  type: 'moderation-applied',
+                  roomId: targetRoom,
+                  targetPeerId: String(targetPeerId),
+                  action
+                })
               );
             }
             break;
@@ -3819,6 +4248,10 @@ async function startServer() {
           case 'chat-message': {
             const { roomId, message, userId, userEmail } = payload;
             if (roomId && message && message.id) {
+              const activeRoomSet = roomSockets.get(roomId);
+              if (activeRoomSet && !activeRoomSet.has(ws)) {
+                break;
+              }
               const effectiveUserId = String(
                 userId ||
                   clientUserId ||

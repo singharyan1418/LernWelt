@@ -10,9 +10,12 @@ import {
   Smartphone,
   Laptop,
   Maximize2,
-  Minimize2
+  Minimize2,
+  MoreVertical,
+  UserMinus
 } from 'lucide-react';
 import {
+  HostModerationAction,
   hasLiveEnabledVideoTrack,
   resolveRemoteTileStatusLabel,
   shouldPreferRelayImageOverlay,
@@ -31,6 +34,8 @@ interface ParticipantVideoTileProps {
   onAudioUnlocked: () => void;
   reactions?: ReadonlyArray<VideoReactionItem>;
   compact?: boolean;
+  isRoomHost?: boolean;
+  onHostModerate?: (peerId: string, action: HostModerationAction, userId?: string) => void;
 }
 
 export const ParticipantVideoTile: React.FC<ParticipantVideoTileProps> = ({
@@ -41,16 +46,44 @@ export const ParticipantVideoTile: React.FC<ParticipantVideoTileProps> = ({
   onAudioAutoplayBlocked,
   onAudioUnlocked,
   reactions = [],
-  compact = false
+  compact = false,
+  isRoomHost = false,
+  onHostModerate
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const hostMenuRef = useRef<HTMLDivElement | null>(null);
   const [hasDecodedVideoFrames, setHasDecodedVideoFrames] = useState(false);
   const [isTileMuted, setIsTileMuted] = useState(false);
+  const [isHostMenuOpen, setIsHostMenuOpen] = useState(false);
 
   const effectiveMuted = isGlobalSpeakerMuted || isTileMuted;
   const isSendingVideo = participant.isCameraActive || participant.isScreenSharing;
   const statusLabel = resolveRemoteTileStatusLabel(participant);
+  const showHostModerationMenu = Boolean(isRoomHost && onHostModerate);
+
+  useEffect(() => {
+    if (!isHostMenuOpen) return;
+    const handleOutside = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node | null;
+      if (hostMenuRef.current && target && !hostMenuRef.current.contains(target)) {
+        setIsHostMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsHostMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('touchstart', handleOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('touchstart', handleOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isHostMenuOpen]);
 
   useEffect(() => {
     if (!isSendingVideo) {
@@ -222,8 +255,8 @@ export const ParticipantVideoTile: React.FC<ParticipantVideoTileProps> = ({
         />
       )}
 
-      {/* Top Controls: Screen Share Indicator & Pin / Spotlight Button */}
-      <div className="absolute top-2 left-2 right-2 flex items-center justify-between gap-1.5 z-20 pointer-events-none">
+      {/* Top Controls: Screen Share Indicator & Pin / Spotlight / Host Three-Dots Menu */}
+      <div className="absolute top-2 left-2 right-2 flex items-center justify-between gap-1.5 z-30 pointer-events-none">
         <div className="min-w-0">
           {participant.isScreenSharing && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-md bg-[#6485F5] text-white text-[10px] sm:text-[11px] font-medium shadow-sm max-w-full">
@@ -233,38 +266,132 @@ export const ParticipantVideoTile: React.FC<ParticipantVideoTileProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1 shrink-0 pointer-events-auto opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
-          <button
-            type="button"
-            onClick={() => setIsTileMuted(prev => !prev)}
-            className="p-1.5 rounded-lg bg-[#10151D]/92 hover:bg-[#232F3F] text-[#F0F2F5] border border-[#293342] cursor-pointer transition-colors"
-            aria-label={isTileMuted ? `Unmute ${participant.name}` : `Mute ${participant.name}`}
-            title={isTileMuted ? `Unmute ${participant.name}` : `Mute ${participant.name}`}
+        <div className="flex items-center gap-1 shrink-0 pointer-events-auto">
+          <div
+            className={`flex items-center gap-1 transition-opacity ${
+              isHostMenuOpen
+                ? 'opacity-100'
+                : 'opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100'
+            }`}
           >
-            {effectiveMuted ? (
-              <VolumeX className="w-3.5 h-3.5 text-rose-400" />
-            ) : (
-              <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
-            )}
-          </button>
+            <button
+              type="button"
+              onClick={() => setIsTileMuted(prev => !prev)}
+              className="p-1.5 rounded-lg bg-[#10151D]/92 hover:bg-[#232F3F] text-[#F0F2F5] border border-[#293342] cursor-pointer transition-colors"
+              aria-label={isTileMuted ? `Unmute ${participant.name}` : `Mute ${participant.name}`}
+              title={isTileMuted ? `Unmute ${participant.name}` : `Mute ${participant.name}`}
+            >
+              {effectiveMuted ? (
+                <VolumeX className="w-3.5 h-3.5 text-rose-400" />
+              ) : (
+                <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
+              )}
+            </button>
 
-          <button
-            type="button"
-            onClick={() => onTogglePin(participant.peerId)}
-            className="p-1.5 rounded-lg bg-[#10151D]/92 hover:bg-[#232F3F] text-[#F0F2F5] border border-[#293342] cursor-pointer transition-colors"
-            aria-label={
-              isSpotlighted
-                ? `Exit spotlight for ${participant.name}`
-                : `Spotlight ${participant.name}`
-            }
-            title={isSpotlighted ? 'Return to Grid' : 'Spotlight Tile'}
-          >
-            {isSpotlighted ? (
-              <Minimize2 className="w-3.5 h-3.5 text-[#6485F5]" />
-            ) : (
-              <Maximize2 className="w-3.5 h-3.5 text-[#F0F2F5]" />
-            )}
-          </button>
+            <button
+              type="button"
+              onClick={() => onTogglePin(participant.peerId)}
+              className="p-1.5 rounded-lg bg-[#10151D]/92 hover:bg-[#232F3F] text-[#F0F2F5] border border-[#293342] cursor-pointer transition-colors"
+              aria-label={
+                isSpotlighted
+                  ? `Exit spotlight for ${participant.name}`
+                  : `Spotlight ${participant.name}`
+              }
+              title={isSpotlighted ? 'Return to Grid' : 'Spotlight Tile'}
+            >
+              {isSpotlighted ? (
+                <Minimize2 className="w-3.5 h-3.5 text-[#6485F5]" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5 text-[#F0F2F5]" />
+              )}
+            </button>
+          </div>
+
+          {showHostModerationMenu && (
+            <div ref={hostMenuRef} className="relative">
+              <button
+                type="button"
+                data-testid="participant-host-menu-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setIsHostMenuOpen(prev => !prev);
+                }}
+                aria-haspopup="menu"
+                aria-expanded={isHostMenuOpen}
+                aria-label={`Host controls for ${participant.name}`}
+                title="Host controls"
+                className={`p-1.5 rounded-lg border cursor-pointer transition-colors ${
+                  isHostMenuOpen
+                    ? 'bg-[#232F3F] border-[#6485F5] text-white'
+                    : 'bg-[#10151D]/92 hover:bg-[#232F3F] text-[#F0F2F5] border-[#293342]'
+                }`}
+              >
+                <MoreVertical className="w-3.5 h-3.5" />
+              </button>
+
+              {isHostMenuOpen && (
+                <div
+                  data-testid="participant-host-menu"
+                  role="menu"
+                  aria-label={`Host actions for ${participant.name}`}
+                  onClick={(e) => e.stopPropagation()}
+                  className={`absolute right-0 top-full mt-1.5 rounded-lg bg-[#10151D]/98 border border-[#293342] shadow-2xl z-50 backdrop-blur-md ${
+                    compact ? 'w-32 py-0.5' : 'w-36 py-1'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="host-action-mute"
+                    onClick={() => {
+                      setIsHostMenuOpen(false);
+                      onHostModerate?.(participant.peerId, 'mute', participant.userId);
+                    }}
+                    className={`w-full flex items-center gap-2 text-left text-[#F0F2F5] hover:bg-[#232F3F] transition-colors cursor-pointer ${
+                      compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+                    }`}
+                  >
+                    <MicOff className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span>Mute</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="host-action-unmute"
+                    onClick={() => {
+                      setIsHostMenuOpen(false);
+                      onHostModerate?.(participant.peerId, 'unmute', participant.userId);
+                    }}
+                    className={`w-full flex items-center gap-2 text-left text-[#F0F2F5] hover:bg-[#232F3F] transition-colors cursor-pointer ${
+                      compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+                    }`}
+                  >
+                    <Mic className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>Unmute</span>
+                  </button>
+
+                  <div className={`border-t border-[#293342] ${compact ? 'my-0.5' : 'my-1'}`} />
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="host-action-remove"
+                    onClick={() => {
+                      setIsHostMenuOpen(false);
+                      onHostModerate?.(participant.peerId, 'remove', participant.userId);
+                    }}
+                    className={`w-full flex items-center gap-2 text-left text-rose-400 hover:bg-rose-500/15 transition-colors cursor-pointer ${
+                      compact ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
+                    }`}
+                  >
+                    <UserMinus className="w-3.5 h-3.5 shrink-0" />
+                    <span>Remove</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

@@ -60,9 +60,20 @@ export function shouldPlayAudioNotification(params: {
 }
 
 let sharedAudioContext: AudioContext | null = null;
+let hasUserInteracted = false;
+
+if (typeof window !== 'undefined') {
+  const markInteracted = () => {
+    hasUserInteracted = true;
+    window.removeEventListener('pointerdown', markInteracted, true);
+    window.removeEventListener('keydown', markInteracted, true);
+  };
+  window.addEventListener('pointerdown', markInteracted, { capture: true, passive: true, once: true });
+  window.addEventListener('keydown', markInteracted, { capture: true, passive: true, once: true });
+}
 
 function getOrCreateAudioContext(): AudioContext | null {
-  if (typeof window === 'undefined') return null;
+  if (typeof window === 'undefined' || !hasUserInteracted) return null;
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;

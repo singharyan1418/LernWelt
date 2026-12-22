@@ -6,6 +6,7 @@
 
 import { ChatMessage, LanguageRoom, UserProfile } from '../types';
 import {
+  HostModerationAction,
   buildCameraConstraintAttempts,
   classifyCameraError,
   computeReactionHorizontalOffset,
@@ -167,6 +168,18 @@ export class WebRTCManager {
   private onRoomMetaCallback: ((room: LanguageRoom) => void) | null = null;
   private onReactionCallback: ((reaction: VideoReactionItem) => void) | null = null;
   private onTeacherPassRequiredCallback: ((teacherId: string | null) => void) | null = null;
+  private onHostMuteChangeCallback:
+    | ((info: { muted: boolean; byHostName?: string }) => void)
+    | null = null;
+  private onRemovedByHostCallback:
+    | ((info: { byHostName?: string; reason?: string }) => void)
+    | null = null;
+  private onModerationErrorCallback:
+    | ((info: { action?: string; error: string }) => void)
+    | null = null;
+  private onModerationAppliedCallback:
+    | ((info: { targetPeerId: string; action: HostModerationAction }) => void)
+    | null = null;
   private logs: string[] = [];
 
   private isCameraOn: boolean = false;
@@ -221,6 +234,39 @@ export class WebRTCManager {
 
   public setOnTeacherPassRequired(cb: (teacherId: string | null) => void) {
     this.onTeacherPassRequiredCallback = cb;
+  }
+
+  public setOnHostMuteChange(cb: (info: { muted: boolean; byHostName?: string }) => void) {
+    this.onHostMuteChangeCallback = cb;
+  }
+
+  public setOnRemovedByHost(cb: (info: { byHostName?: string; reason?: string }) => void) {
+    this.onRemovedByHostCallback = cb;
+  }
+
+  public setOnModerationError(cb: (info: { action?: string; error: string }) => void) {
+    this.onModerationErrorCallback = cb;
+  }
+
+  public setOnModerationApplied(
+    cb: (info: { targetPeerId: string; action: HostModerationAction }) => void
+  ) {
+    this.onModerationAppliedCallback = cb;
+  }
+
+  public moderateParticipant(
+    targetPeerId: string,
+    action: HostModerationAction,
+    targetUserId?: string
+  ) {
+    if (!targetPeerId || this.isDisposed) return;
+    this.sendWsMessage({
+      type: 'host-moderation',
+      roomId: this.roomId,
+      targetPeerId,
+      ...(targetUserId ? { targetUserId } : {}),
+      action
+    });
   }
 
   public updatePresentationNote(note: string) {
@@ -530,6 +576,46 @@ export class WebRTCManager {
     }
   }
 
+  private sanitizeWsInlineImage(value: unknown): string | undefined {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.startsWith('data:') && trimmed.length > 8192) {
+      return undefined;
+    }
+    return trimmed;
+  }
+
+  private sanitizeWsPayload(msg: Record<string, any>): Record<string, any> {
+    const out: Record<string, any> = { ...msg };
+    if (out.user && typeof out.user === 'object') {
+      out.user = {
+        ...out.user,
+        avatarUrl: this.sanitizeWsInlineImage(out.user.avatarUrl)
+      };
+    }
+    if ('senderAvatar' in out) {
+      out.senderAvatar = this.sanitizeWsInlineImage(out.senderAvatar);
+    }
+    if (out.roomMeta && typeof out.roomMeta === 'object') {
+      const sanitizedMeta: Record<string, any> = { ...out.roomMeta };
+      for (const key of ['coverImage', 'hostAvatar', 'bannerUrl', 'thumbnailUrl']) {
+        if (key in sanitizedMeta) {
+          sanitizedMeta[key] = this.sanitizeWsInlineImage(sanitizedMeta[key]);
+        }
+      }
+      out.roomMeta = sanitizedMeta;
+    }
+    if (out.message && typeof out.message === 'object') {
+      const sanitizedMessage: Record<string, any> = { ...out.message };
+      if ('senderAvatarUrl' in sanitizedMessage) {
+        sanitizedMessage.senderAvatarUrl = this.sanitizeWsInlineImage(sanitizedMessage.senderAvatarUrl);
+      }
+      out.message = sanitizedMessage;
+    }
+    return out;
+  }
+
   private sendWsMessage(msg: Record<string, any>) {
     if (this.isDisposed) return;
     const enriched = {
@@ -541,8 +627,13 @@ export class WebRTCManager {
     };
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(enriched));
-    } else if (
+      const serialized = JSON.stringify(this.sanitizeWsPayload(enriched));
+      if (serialized.length <= 450 * 1024) {
+        this.ws.send(serialized);
+        return;
+      }
+    }
+    if (
       msg.type !== 'ping' &&
       msg.type !== 'leave-room' &&
       msg.type !== 'video-frame' &&
@@ -906,6 +997,75 @@ export class WebRTCManager {
       case 'teacher-pass-required': {
         if (this.onTeacherPassRequiredCallback) {
           this.onTeacherPassRequiredCallback(payload.teacherId || null);
+        }
+        break;
+      }
+
+      case 'host-muted': {
+        const isMuted = Boolean(payload.muted);
+        if (isMuted) {
+          this.isMicOn = false;
+          if (this.localStream) {
+            this.localStream.getAudioTracks().forEach(track => {
+              track.enabled = false;
+            });
+          }
+          this.log('Your microphone was muted by the room host.');
+          this.notifyState({ isMicActive: false, audioLevel: 0 });
+          this.broadcastMediaState();
+          this.onHostMuteChangeCallback?.({
+            muted: true,
+            byHostName: typeof payload.byHostName === 'string' ? payload.byHostName : undefined
+          });
+        } else {
+          if (this.localStream && this.localStream.getAudioTracks().length > 0) {
+            this.isMicOn = true;
+            this.localStream.getAudioTracks().forEach(track => {
+              track.enabled = true;
+            });
+            this.notifyState({ isMicActive: true });
+            this.broadcastMediaState();
+          } else {
+            this.startLocalMedia('audio-only', this.currentFacingMode).catch(() => {});
+          }
+          this.log('Your microphone was unmuted by the room host.');
+          this.onHostMuteChangeCallback?.({
+            muted: false,
+            byHostName: typeof payload.byHostName === 'string' ? payload.byHostName : undefined
+          });
+        }
+        break;
+      }
+
+      case 'host-removed': {
+        const reason =
+          typeof payload.reason === 'string'
+            ? payload.reason
+            : 'You were removed from the room by the host.';
+        this.log(reason);
+        const cb = this.onRemovedByHostCallback;
+        this.endCall();
+        cb?.({
+          byHostName: typeof payload.byHostName === 'string' ? payload.byHostName : undefined,
+          reason
+        });
+        break;
+      }
+
+      case 'moderation-error': {
+        this.onModerationErrorCallback?.({
+          action: typeof payload.action === 'string' ? payload.action : undefined,
+          error: typeof payload.error === 'string' ? payload.error : 'Action not allowed.'
+        });
+        break;
+      }
+
+      case 'moderation-applied': {
+        if (payload.targetPeerId && payload.action) {
+          this.onModerationAppliedCallback?.({
+            targetPeerId: String(payload.targetPeerId),
+            action: payload.action as HostModerationAction
+          });
         }
         break;
       }
@@ -2261,21 +2421,28 @@ export class WebRTCManager {
         this.relayCaptureCanvas.height
       );
       const quality = this.isScreenOn ? 0.72 : 0.62;
-      const frame = this.relayCaptureCanvas.toDataURL('image/jpeg', quality);
-      this.ws.send(
-        JSON.stringify({
-          type: 'video-frame',
-          roomId: this.roomId,
-          senderId: this.peerId,
-          senderName: this.currentUser.name,
-          senderAvatar: this.currentUser.avatarUrl,
-          isCameraActive: this.isCameraOn,
-          isScreenSharing: this.isScreenOn,
-          isCanvasVideo,
-          excludePeerIds,
-          frame
-        })
-      );
+      let frame = this.relayCaptureCanvas.toDataURL('image/jpeg', quality);
+      if (frame.length > 260_000) {
+        frame = this.relayCaptureCanvas.toDataURL('image/jpeg', 0.42);
+      }
+      if (frame.length > 380_000) {
+        return;
+      }
+      const payload = JSON.stringify({
+        type: 'video-frame',
+        roomId: this.roomId,
+        senderId: this.peerId,
+        senderName: this.currentUser.name,
+        senderAvatar: this.sanitizeWsInlineImage(this.currentUser.avatarUrl),
+        isCameraActive: this.isCameraOn,
+        isScreenSharing: this.isScreenOn,
+        isCanvasVideo,
+        excludePeerIds,
+        frame
+      });
+      if (payload.length <= 450 * 1024) {
+        this.ws.send(payload);
+      }
     } catch {}
   }
 

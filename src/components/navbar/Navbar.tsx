@@ -217,6 +217,9 @@ export const DesktopSidebar: React.FC<NavbarProps> = ({
             <img
               src={BRAND_IMAGES.logo}
               alt="LernWelt logo"
+              width={36}
+              height={36}
+              decoding="async"
               className="w-full h-full object-contain"
             />
           </div>
@@ -344,6 +347,9 @@ export const DesktopSidebar: React.FC<NavbarProps> = ({
             <img
               src={avatarSrc}
               alt={userProfile.name}
+              width={28}
+              height={28}
+              decoding="async"
               referrerPolicy="no-referrer"
               onError={() => {
                 if (avatarSrc !== fallbackAvatar) setAvatarSrc(fallbackAvatar);
@@ -428,6 +434,9 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <img
                   src={BRAND_IMAGES.logo}
                   alt="LernWelt logo"
+                  width={32}
+                  height={32}
+                  decoding="async"
                   className="w-full h-full object-contain"
                 />
               </div>
@@ -531,6 +540,9 @@ export const Navbar: React.FC<NavbarProps> = ({
               <img
                 src={avatarSrc}
                 alt={userProfile.name}
+                width={28}
+                height={28}
+                decoding="async"
                 referrerPolicy="no-referrer"
                 onError={() => {
                   if (avatarSrc !== fallbackAvatar) setAvatarSrc(fallbackAvatar);

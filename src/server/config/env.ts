@@ -142,7 +142,7 @@ export function loadRuntimeConfig(): RuntimeConfig {
     },
     ws: {
       heartbeatMs: parsePositiveInt(process.env.WS_HEARTBEAT_MS, 25000, 5000, 60000),
-      maxPayloadBytes: parsePositiveInt(process.env.WS_MAX_PAYLOAD_BYTES, 128 * 1024, 16 * 1024, 1024 * 1024),
+      maxPayloadBytes: parsePositiveInt(process.env.WS_MAX_PAYLOAD_BYTES, 512 * 1024, 16 * 1024, 1024 * 1024),
     },
   };
 }

@@ -33,6 +33,7 @@ export interface LanguageRoom {
   welcomeMessage: string;
   suggestedPhrases: string[];
   roomKind?: RoomDirectoryKind;
+  createdByUserId?: string;
 }
 
 export type MediaJoinMode = 'not-started' | 'audio-only' | 'video-and-audio' | 'text-only';

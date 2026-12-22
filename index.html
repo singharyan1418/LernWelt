@@ -26,15 +26,41 @@
           root.style.colorScheme = theme;
           var meta = document.querySelector('meta[name="color-scheme"]');
           if (meta) meta.setAttribute('content', theme);
+          var hasSession = false;
+          try {
+            var sp = new URLSearchParams(window.location.search);
+            hasSession = sp.get('autostart') === '1' || Boolean(localStorage.getItem('lernwelt_verified_session_v2'));
+          } catch (e2) {}
+          if (hasSession) {
+            var link = document.createElement('link');
+            link.rel = 'preload';
+            link.as = 'image';
+            link.href = window.innerWidth < 768 ? '/assets/aistudio/hero_monuments_800.webp' : '/assets/aistudio/hero_monuments_1440.webp';
+            link.setAttribute('fetchpriority', 'high');
+            document.head.appendChild(link);
+          }
         } catch (e) {}
       })();
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
+      rel="preload"
+      as="style"
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap"
+    />
+    <link
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap"
       rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
     />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
   </head>
   <body class="lw-dynamic-canvas selection:bg-[#6485F5] selection:text-white antialiased">
     <div id="root"></div>

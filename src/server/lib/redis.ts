@@ -92,6 +92,12 @@ export class RedisService {
         }
       });
 
+      this.subClient.on('ready', () => {
+        for (const channel of this.subscriptions.keys()) {
+          void this.subClient?.subscribe(channel).catch(() => {});
+        }
+      });
+
       this.subClient.on('error', () => {
         // pubClient logs the structured error
       });

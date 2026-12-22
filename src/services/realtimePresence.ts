@@ -1,5 +1,6 @@
 import { LanguageRoom, PersonalTeacher, TeacherLessonBooking, UserProfile } from '../types';
 import { RandomCallMode, VerifiedRandomCandidate } from './randomConnectLogic';
+import { fetchWithTimeout } from '../utils/fetchWithTimeout';
 
 export interface OnlineUser {
   id: string;
@@ -50,6 +51,18 @@ export interface RandomConnectCallbacks {
   onRejected?: (error: string) => void;
 }
 
+const MAX_WS_INLINE_DATA_URI_CHARS = 8192;
+
+function sanitizeWsAvatarUrl(url?: string): string | undefined {
+  if (typeof url !== 'string') return undefined;
+  const trimmed = url.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('data:') && trimmed.length > MAX_WS_INLINE_DATA_URI_CHARS) {
+    return undefined;
+  }
+  return trimmed;
+}
+
 class RealtimePresenceService {
   private ws: WebSocket | null = null;
   private currentUser: UserProfile | null = null;
@@ -59,36 +72,86 @@ class RealtimePresenceService {
   private randomConnectCallbacks: RandomConnectCallbacks = {};
   private heartbeatInterval: any = null;
   private reconnectTimeout: any = null;
+  private reconnectAttempt = 0;
   private isDisposed = false;
+  private registerInFlight = false;
+  private lifecycleListenersAttached = false;
+
+  private readonly handleVisibilityOrOnline = () => {
+    if (this.isDisposed || !this.currentUser) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+    this.reconnectAttempt = 0;
+    if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+      this.connectPresenceWs();
+    }
+    this.registerWithServer(this.currentUser);
+  };
+
+  private ensureLifecycleListeners() {
+    if (this.lifecycleListenersAttached || typeof window === 'undefined') return;
+    this.lifecycleListenersAttached = true;
+    document.addEventListener('visibilitychange', this.handleVisibilityOrOnline);
+    window.addEventListener('online', this.handleVisibilityOrOnline);
+  }
+
+  private removeLifecycleListeners() {
+    if (!this.lifecycleListenersAttached || typeof window === 'undefined') return;
+    this.lifecycleListenersAttached = false;
+    document.removeEventListener('visibilitychange', this.handleVisibilityOrOnline);
+    window.removeEventListener('online', this.handleVisibilityOrOnline);
+  }
 
   public init(user: UserProfile, onIncomingCall?: (call: IncomingCallEvent) => void) {
     this.isDisposed = false;
+    this.reconnectAttempt = 0;
     this.currentUser = user;
     if (onIncomingCall) {
       this.onIncomingCallCallback = onIncomingCall;
     }
+    this.ensureLifecycleListeners();
 
-    this.registerWithServer(user);
-    if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
-      this.connectPresenceWs();
-    } else if (this.ws.readyState === WebSocket.OPEN) {
+    const wsOpen = this.ws && this.ws.readyState === WebSocket.OPEN;
+    if (wsOpen) {
+      this.sendWsRegister(user);
+    } else {
+      this.registerWithServer(user);
+      if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+        this.connectPresenceWs();
+      }
+    }
+
+    if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
+    this.heartbeatInterval = setInterval(() => {
+      if (this.isDisposed || !this.currentUser) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      // Avoid redundant HTTP heartbeat when the WebSocket is already live
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.sendWsRegister(this.currentUser);
+      } else {
+        this.registerWithServer(this.currentUser);
+      }
+    }, 30000);
+  }
+
+  private sendWsRegister(user: UserProfile) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
       this.ws.send(
         JSON.stringify({
           type: 'register-user',
           user: {
             ...user,
+            avatarUrl: sanitizeWsAvatarUrl(user.avatarUrl),
             device: /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ? 'mobile' : 'desktop'
           }
         })
       );
+    } catch {
+      // Ignore send errors
     }
-
-    if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
-    this.heartbeatInterval = setInterval(() => {
-      if (this.currentUser) {
-        this.registerWithServer(this.currentUser);
-      }
-    }, 25000);
   }
 
   public setOnCallResponse(cb: (response: { accepted: boolean; roomId: string }) => void) {
@@ -104,24 +167,46 @@ class RealtimePresenceService {
   }
 
   private async registerWithServer(user: UserProfile) {
+    if (this.registerInFlight) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    this.registerInFlight = true;
     try {
-      await fetch('/api/presence/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          user: {
-            ...user,
-            device: /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ? 'mobile' : 'desktop'
-          }
-        })
-      });
+      await fetchWithTimeout(
+        '/api/presence/register',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            user: {
+              ...user,
+              device: /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ? 'mobile' : 'desktop'
+            }
+          })
+        },
+        8000
+      );
     } catch {
       // Ignore network hiccup
+    } finally {
+      this.registerInFlight = false;
     }
+  }
+
+  private scheduleReconnect() {
+    if (this.isDisposed) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
+    // Exponential backoff: 2s, 4s, 8s, 16s, capped at 30s with +/-15% jitter
+    const baseDelay = Math.min(30000, 2000 * Math.pow(2, this.reconnectAttempt));
+    const jitter = baseDelay * (0.85 + Math.random() * 0.3);
+    this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 8);
+    this.reconnectTimeout = setTimeout(() => this.connectPresenceWs(), Math.round(jitter));
   }
 
   private connectPresenceWs() {
     if (typeof window === 'undefined' || this.isDisposed) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}`;
 
@@ -129,16 +214,9 @@ class RealtimePresenceService {
       this.ws = new WebSocket(wsUrl);
 
       this.ws.onopen = () => {
+        this.reconnectAttempt = 0;
         if (this.currentUser) {
-          this.ws?.send(
-            JSON.stringify({
-              type: 'register-user',
-              user: {
-                ...this.currentUser,
-                device: /iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ? 'mobile' : 'desktop'
-              }
-            })
-          );
+          this.sendWsRegister(this.currentUser);
         }
       };
 
@@ -182,13 +260,10 @@ class RealtimePresenceService {
       };
 
       this.ws.onclose = () => {
-        if (!this.isDisposed) {
-          if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
-          this.reconnectTimeout = setTimeout(() => this.connectPresenceWs(), 4000);
-        }
+        this.scheduleReconnect();
       };
     } catch {
-      // WS fallback handled by HTTP polling
+      this.scheduleReconnect();
     }
   }
 
@@ -238,7 +313,11 @@ class RealtimePresenceService {
         this.ws.send(
           JSON.stringify({
             type: 'random-connect:join',
-            ...params
+            ...params,
+            user: {
+              ...params.user,
+              avatarUrl: sanitizeWsAvatarUrl(params.user.avatarUrl)
+            }
           })
         );
         return { status: 'waiting' };
@@ -278,7 +357,15 @@ class RealtimePresenceService {
     };
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(payload));
+      this.ws.send(
+        JSON.stringify({
+          ...payload,
+          caller: {
+            ...payload.caller,
+            avatarUrl: sanitizeWsAvatarUrl(payload.caller.avatarUrl)
+          }
+        })
+      );
     } else {
       fetch('/api/webrtc/signal', {
         method: 'POST',
@@ -315,6 +402,7 @@ class RealtimePresenceService {
 
   public cleanup() {
     this.isDisposed = true;
+    this.removeLifecycleListeners();
     if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
     if (this.reconnectTimeout) clearTimeout(this.reconnectTimeout);
     if (this.ws) {

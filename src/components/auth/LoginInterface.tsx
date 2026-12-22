@@ -28,6 +28,7 @@ import {
 } from '../../services/uiLocalization';
 import { BRAND_IMAGES } from '../../utils/brandAssets';
 import { SUPPORTED_COUNTRY_OPTIONS } from '../../services/countryMonumentLogic';
+import { fetchWithTimeout } from '../../utils/fetchWithTimeout';
 
 interface LoginInterfaceProps {
   onLoginSuccess: (
@@ -128,7 +129,7 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
 
     setIsLoading(true);
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await fetchWithTimeout('/api/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -213,7 +214,7 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
         ]
       };
 
-      const res = await fetch('/api/auth/register', {
+      const res = await fetchWithTimeout('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -251,19 +252,28 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
       <div className="w-full max-w-6xl grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         {/* Left Column: Visual Editorial Showcase */}
         <motion.div
-          initial={{ opacity: 0, y: 10 }}
+          initial={false}
           animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.25 }}
           className="hidden lg:flex lg:col-span-6 relative rounded-2xl overflow-hidden border border-slate-200 dark:border-[#293342] bg-[#161D27] flex-col justify-between min-h-[640px] shadow-xl dark:shadow-[0_16px_44px_-16px_rgba(0,0,0,0.75)]"
         >
           {!heroImageError ? (
-            <img
-              src={LOGIN_SHOWCASE_IMAGE}
-              alt="Learner conversing on a live language exchange video session"
-              referrerPolicy="no-referrer"
-              onError={() => setHeroImageError(true)}
-              className="absolute inset-0 w-full h-full object-cover"
-            />
+            <picture className="absolute inset-0 block w-full h-full">
+              {/* Avoid downloading the 90 KB desktop-only showcase image on mobile viewports */}
+              <source
+                media="(max-width: 1023px)"
+                srcSet="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+              />
+              <img
+                src={LOGIN_SHOWCASE_IMAGE}
+                alt="Learner conversing on a live language exchange video session"
+                width={960}
+                height={1200}
+                decoding="async"
+                referrerPolicy="no-referrer"
+                onError={() => setHeroImageError(true)}
+                className="w-full h-full object-cover"
+              />
+            </picture>
           ) : (
             <div className="absolute inset-0 bg-[#161D27]" />
           )}
@@ -278,6 +288,9 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
                 <img
                   src={BRAND_IMAGES.logo}
                   alt="LernWelt logo"
+                  width={40}
+                  height={40}
+                  decoding="async"
                   className="w-full h-full object-contain"
                 />
               </div>
@@ -340,9 +353,8 @@ export const LoginInterface: React.FC<LoginInterfaceProps> = ({
 
         {/* Right Column: Direct Authentication Card */}
         <motion.div
-          initial={{ opacity: 0, y: 10 }}
+          initial={false}
           animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.25, delay: 0.04 }}
           className="lg:col-span-6 bg-white dark:bg-[#161D27] border border-slate-200 dark:border-[#293342] rounded-2xl p-6 sm:p-8 lg:p-10 flex flex-col justify-between shadow-lg dark:shadow-[0_16px_44px_-16px_rgba(0,0,0,0.75)]"
         >
           <div>

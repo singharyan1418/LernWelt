@@ -48,6 +48,7 @@ import {
 import { WebRTCManager, WebRTCState } from '../../services/webrtcManager';
 import { analyzeSentence } from '../../services/aiService';
 import {
+  HostModerationAction,
   buildRoomInviteUrl,
   computeFullscreenVideoGridClass,
   computeNextFullscreenControlsVisible,
@@ -55,6 +56,7 @@ import {
   getSixDigitRoomCode,
   hasLiveEnabledVideoTrack,
   isRoomChatPanelVisible,
+  isUserRoomHost,
   mergeChatMessages,
   pruneExpiredVideoReactions,
   resolveInitialRoomChatState,
@@ -90,6 +92,7 @@ interface WebRTCRoomProps {
   chatHeaderTitle?: string;
   audioNotificationsEnabled?: boolean;
   onTeacherPassRequired?: (teacherId: string | null) => void;
+  onRemovedFromRoom?: (message: string) => void;
 }
 
 export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
@@ -105,7 +108,8 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
   compactViewportOffset = false,
   chatHeaderTitle,
   audioNotificationsEnabled,
-  onTeacherPassRequired
+  onTeacherPassRequired,
+  onRemovedFromRoom
 }) => {
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const participantsScrollRef = useRef<HTMLDivElement | null>(null);
@@ -115,6 +119,7 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
   const videoStageFullscreenRef = useRef<HTMLDivElement | null>(null);
   const webrtcManagerRef = useRef<WebRTCManager | null>(null);
   const typingStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const moderationNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const seenAudioMessageIdsRef = useRef<Set<string>>(new Set());
   const audioNotificationsEnabledRef = useRef<boolean | undefined>(audioNotificationsEnabled);
   audioNotificationsEnabledRef.current = audioNotificationsEnabled;
@@ -122,6 +127,10 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
     onTeacherPassRequired
   );
   onTeacherPassRequiredRef.current = onTeacherPassRequired;
+  const onRemovedFromRoomRef = useRef<((message: string) => void) | undefined>(onRemovedFromRoom);
+  onRemovedFromRoomRef.current = onRemovedFromRoom;
+  const onBackToRoomsRef = useRef<(() => void) | undefined>(onBackToRooms);
+  onBackToRoomsRef.current = onBackToRooms;
 
   const [mediaJoinMode, setMediaJoinMode] = useState<MediaJoinMode>('not-started');
   const [activeRoomMeta, setActiveRoomMeta] = useState<LanguageRoom>(currentRoom);
@@ -131,6 +140,23 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
   const [activeReactions, setActiveReactions] = useState<VideoReactionItem[]>([]);
   const [isReactionPickerOpen, setIsReactionPickerOpen] = useState(false);
   const [localPeerId, setLocalPeerId] = useState<string>(userProfile.id);
+  const [moderationNotice, setModerationNotice] = useState<{
+    message: string;
+    tone: 'info' | 'warning' | 'error';
+  } | null>(null);
+
+  const showModerationNotice = useCallback(
+    (message: string, tone: 'info' | 'warning' | 'error' = 'info') => {
+      setModerationNotice({ message, tone });
+      if (moderationNoticeTimerRef.current) {
+        clearTimeout(moderationNoticeTimerRef.current);
+      }
+      moderationNoticeTimerRef.current = setTimeout(() => {
+        setModerationNotice(null);
+      }, 4000);
+    },
+    []
+  );
 
   const [webrtcState, setWebrtcState] = useState<WebRTCState>({
     hasMediaPermission: false,
@@ -243,6 +269,40 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
       onTeacherPassRequiredRef.current?.(teacherId);
     });
 
+    manager.setOnHostMuteChange(({ muted, byHostName }) => {
+      const actor = byHostName || 'The room host';
+      showModerationNotice(
+        muted
+          ? `${actor} muted your microphone.`
+          : `${actor} unmuted your microphone.`,
+        muted ? 'warning' : 'info'
+      );
+    });
+
+    manager.setOnRemovedByHost(({ reason }) => {
+      const msg = reason || 'You were removed from the room by the host.';
+      if (onRemovedFromRoomRef.current) {
+        onRemovedFromRoomRef.current(msg);
+      } else {
+        showModerationNotice(msg, 'error');
+        onBackToRoomsRef.current?.();
+      }
+    });
+
+    manager.setOnModerationError(({ error }) => {
+      showModerationNotice(error || 'Action not allowed.', 'error');
+    });
+
+    manager.setOnModerationApplied(({ action }) => {
+      const label =
+        action === 'mute'
+          ? 'Participant muted.'
+          : action === 'unmute'
+            ? 'Participant unmuted.'
+            : 'Participant removed from the room.';
+      showModerationNotice(label, action === 'remove' ? 'warning' : 'info');
+    });
+
     manager.setOnChatMessage((incomingMsg) => {
       const normalized = mergeChatMessages([], incomingMsg, userProfile.id, myPeerId)[0];
       setChatMessages(prev => mergeChatMessages(prev, incomingMsg, userProfile.id, myPeerId));
@@ -317,6 +377,9 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
     return () => {
       if (typingStopTimerRef.current) {
         clearTimeout(typingStopTimerRef.current);
+      }
+      if (moderationNoticeTimerRef.current) {
+        clearTimeout(moderationNoticeTimerRef.current);
       }
       manager.endCall();
       webrtcManagerRef.current = null;
@@ -744,6 +807,14 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
   };
 
   const badgeRoomCode = getSixDigitRoomCode(activeRoomMeta.id);
+  const isCurrentUserRoomHost = isUserRoomHost(activeRoomMeta, userProfile.id);
+
+  const handleHostModerate = useCallback(
+    (targetPeerId: string, action: HostModerationAction, targetUserId?: string) => {
+      webrtcManagerRef.current?.moderateParticipant(targetPeerId, action, targetUserId);
+    },
+    []
+  );
 
   const copyRoomCodeOnly = () => {
     navigator.clipboard.writeText(badgeRoomCode).catch(() => {});
@@ -762,19 +833,22 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
             .map(p => p.name)
             .join(', ')}${remoteParticipants.length > 2 ? ` +${remoteParticipants.length - 2}` : ''}`;
 
-  const renderLocalTile = (compact: boolean = false) => {
+  const renderLocalTile = (compact: boolean = false, mobilePip: boolean = false) => {
     const isLocalSpotlighted = spotlightTargetId === 'local';
     return (
       <div
         data-testid="local-video-tile"
         data-screen-sharing={webrtcState.isScreenSharing ? 'true' : 'false'}
+        data-mobile-pip={mobilePip ? 'true' : 'false'}
         className={`group relative rounded-xl overflow-hidden bg-[#0E1422] border flex items-center justify-center transition-colors ${
           webrtcState.isScreenSharing
             ? 'border-[#5C6AE0]/70'
             : webrtcState.isMicActive && webrtcState.audioLevel > 12
               ? 'border-emerald-500/70'
               : 'border-[#1D263B]'
-        } ${compact ? 'min-h-[110px]' : 'min-h-[140px]'} w-full h-full`}
+        } ${compact ? 'min-h-[110px]' : 'min-h-[140px]'} ${
+          mobilePip ? 'max-md:min-h-0 max-md:rounded-2xl max-md:border-2 max-md:border-white/30' : ''
+        } w-full h-full`}
       >
         <video
           ref={localVideoRef}
@@ -825,7 +899,7 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
                   onClick={(e) => e.stopPropagation()}
                   className={`pointer-events-auto flex flex-wrap items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#090E18]/92 border border-amber-500/40 text-[11px] text-amber-200 max-w-full shadow-lg ${
                     isVideoFullscreen ? 'mr-32' : ''
-                  }`}
+                  } ${mobilePip ? 'max-md:hidden' : ''}`}
                 >
                   <span className="leading-snug max-w-[300px] sm:max-w-[440px]" title={webrtcState.cameraError}>
                     {webrtcState.cameraError}
@@ -858,7 +932,9 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
             <button
               type="button"
               onClick={() => handleTogglePin('local')}
-              className="pointer-events-auto opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-lg bg-[#090E18]/92 hover:bg-[#141C2E] text-[#C6CEE0] border border-[#283450] cursor-pointer transition-opacity shrink-0"
+              className={`pointer-events-auto opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-lg bg-[#090E18]/92 hover:bg-[#141C2E] text-[#C6CEE0] border border-[#283450] cursor-pointer transition-opacity shrink-0 ${
+                mobilePip ? 'max-md:hidden' : ''
+              }`}
               aria-label={isLocalSpotlighted ? 'Exit spotlight for your tile' : 'Spotlight your tile'}
               title={isLocalSpotlighted ? 'Return to Grid' : 'Spotlight Your Tile'}
             >
@@ -970,22 +1046,49 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
         )}
 
         {/* Bottom Local Status Bar */}
-        <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between pointer-events-none z-20 gap-1">
-          <div className="flex items-center gap-1.5 bg-[#090E18]/92 px-2.5 py-1 rounded-md border border-[#1D263B] min-w-0">
-            <span className="font-medium text-[11px] sm:text-xs text-[#F1F4FA] truncate">
-              You ({userProfile.name})
-            </span>
+        <div
+          className={`absolute bottom-2 left-2 right-2 flex items-center justify-between pointer-events-none z-20 gap-1 ${
+            mobilePip ? 'max-md:bottom-1.5 max-md:left-1.5 max-md:right-1.5' : ''
+          }`}
+        >
+          <div
+            className={`flex items-center gap-1.5 bg-[#090E18]/92 px-2.5 py-1 rounded-md border border-[#1D263B] min-w-0 ${
+              mobilePip ? 'max-md:px-1.5 max-md:py-0.5 max-md:rounded max-md:border-white/15 max-md:bg-[#090E18]/80' : ''
+            }`}
+          >
+            {mobilePip ? (
+              <>
+                <span className="md:hidden font-medium text-[10px] leading-tight text-[#F1F4FA] truncate">
+                  You
+                </span>
+                <span className="hidden md:inline font-medium text-[11px] sm:text-xs text-[#F1F4FA] truncate">
+                  You ({userProfile.name})
+                </span>
+              </>
+            ) : (
+              <span className="font-medium text-[11px] sm:text-xs text-[#F1F4FA] truncate">
+                You ({userProfile.name})
+              </span>
+            )}
           </div>
 
           {isAnyLocalMediaActive && (
-            <div className="flex items-center gap-1.5 bg-[#090E18]/92 px-2 py-1 rounded-md border border-[#1D263B]">
+            <div
+              className={`flex items-center gap-1.5 bg-[#090E18]/92 px-2 py-1 rounded-md border border-[#1D263B] ${
+                mobilePip ? 'max-md:p-1 max-md:rounded max-md:border-white/15 max-md:bg-[#090E18]/80' : ''
+              }`}
+            >
               {webrtcState.isMicActive ? (
                 <Mic className="w-3 h-3 text-emerald-400" />
               ) : (
                 <MicOff className="w-3 h-3 text-rose-400" />
               )}
               {webrtcState.isScreenSharing && <MonitorUp className="w-3 h-3 text-[#8B97EE]" />}
-              <div className="w-9 h-1.5 bg-[#1D263B] rounded-full overflow-hidden">
+              <div
+                className={`w-9 h-1.5 bg-[#1D263B] rounded-full overflow-hidden ${
+                  mobilePip ? 'max-md:hidden' : ''
+                }`}
+              >
                 <div
                   className="h-full bg-emerald-400 transition-all duration-75"
                   style={{
@@ -1018,6 +1121,12 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
   const isSpotlightLayoutActive =
     isAnyPeerConnected &&
     (spotlightTargetId === 'local' || Boolean(spotlightRemoteParticipant));
+
+  const useMobileSelfPip =
+    showLocalVideoFeed &&
+    !webrtcState.isScreenSharing &&
+    !isSpotlightLayoutActive &&
+    remoteParticipants.length <= 1;
 
   const stageConfig = computeParticipantStageConfig(
     remoteParticipants.length === 0 ? 2 : totalParticipants,
@@ -1323,7 +1432,7 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
           className={
             isVideoFullscreen
               ? 'fixed inset-0 z-[100] w-screen h-screen bg-[#080B12] p-2 sm:p-4 flex flex-col justify-between overflow-hidden cursor-pointer select-none'
-              : `p-2.5 sm:p-4 flex flex-col justify-between bg-slate-100 dark:bg-[#080B12] overflow-hidden min-h-0 ${
+              : `relative p-2.5 sm:p-4 flex flex-col justify-between bg-slate-100 dark:bg-[#080B12] overflow-hidden min-h-0 ${
                   mobileTab === 'chat'
                     ? 'hidden lg:flex lg:flex-1'
                     : mobileTab === 'split'
@@ -1332,6 +1441,23 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
                 }`
           }
         >
+          {moderationNotice && (
+            <div
+              data-testid="host-moderation-notice"
+              role="status"
+              aria-live="polite"
+              className={`absolute top-3 left-1/2 -translate-x-1/2 z-[130] px-3.5 py-1.5 rounded-lg border text-xs font-medium shadow-lg backdrop-blur-md pointer-events-none whitespace-nowrap ${
+                moderationNotice.tone === 'error'
+                  ? 'bg-rose-950/95 border-rose-500/60 text-rose-100'
+                  : moderationNotice.tone === 'warning'
+                    ? 'bg-amber-950/95 border-amber-500/60 text-amber-100'
+                    : 'bg-[#10151D]/95 border-[#6485F5]/60 text-[#F0F2F5]'
+              }`}
+            >
+              {moderationNotice.message}
+            </div>
+          )}
+
           {isVideoFullscreen && (
             <button
               type="button"
@@ -1518,6 +1644,8 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
                           (r) => r.senderId === spotlightRemoteParticipant.peerId
                         )}
                         compact={false}
+                        isRoomHost={isCurrentUserRoomHost}
+                        onHostModerate={handleHostModerate}
                       />
                     )}
               </div>
@@ -1548,13 +1676,15 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
                           (r) => r.senderId === participant.peerId
                         )}
                         compact={true}
+                        isRoomHost={isCurrentUserRoomHost}
+                        onHostModerate={handleHostModerate}
                       />
                     </div>
                   ))}
               </div>
             </div>
           ) : (
-            <div className="flex-1 flex flex-col min-h-0 gap-2">
+            <div className="relative flex-1 flex flex-col min-h-0 gap-2">
               {/* Multi-Person (>2) Scroll Navigation Bar */}
               {!isVideoFullscreen && stageConfig.isScrollableMultiRoom && (
                 <div
@@ -1644,7 +1774,7 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
                   isVideoFullscreen
                     ? computeFullscreenVideoGridClass(remoteParticipants.length)
                     : stageConfig.gridClass
-                } ${
+                } ${useMobileSelfPip ? 'max-md:grid-cols-1' : ''} ${
                   !isVideoFullscreen && stageConfig.isScrollableMultiRoom
                     ? 'auto-rows-max pr-1 scroll-smooth'
                     : 'auto-rows-fr'
@@ -1668,6 +1798,8 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
                           (r) => r.senderId === participant.peerId
                         )}
                         compact={false}
+                        isRoomHost={isCurrentUserRoomHost}
+                        onHostModerate={handleHostModerate}
                       />
                     </div>
                   ))
@@ -1675,10 +1807,20 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
                   /* Empty Waiting Card when You Are First in the Room */
                   <div
                     data-testid="empty-room-invite-tile"
-                    className="relative rounded-xl overflow-hidden bg-white dark:bg-[#0E1422] border border-slate-200 dark:border-[#1D263B] shadow-xs dark:shadow-none flex flex-col items-center justify-center p-4 sm:p-6 text-center min-h-[180px] h-full"
+                    className={`relative rounded-xl overflow-hidden bg-white dark:bg-[#0E1422] border border-slate-200 dark:border-[#1D263B] shadow-xs dark:shadow-none flex flex-col items-center justify-center p-4 sm:p-6 text-center min-h-[180px] h-full ${
+                      useMobileSelfPip
+                        ? mobileTab === 'split'
+                          ? 'max-md:justify-start max-md:pt-5 max-md:pb-4'
+                          : 'max-md:pb-32'
+                        : ''
+                    }`}
                   >
-                    <div className="space-y-3 max-w-xs">
-                      <div className="w-11 h-11 sm:w-12 sm:h-12 mx-auto rounded-lg bg-[#5C6AE0]/12 border border-[#5C6AE0]/25 flex items-center justify-center text-indigo-600 dark:text-[#8B97EE]">
+                    <div className={`max-w-xs ${useMobileSelfPip && mobileTab === 'split' ? 'max-md:space-y-2 space-y-3' : 'space-y-3'}`}>
+                      <div
+                        className={`w-11 h-11 sm:w-12 sm:h-12 mx-auto rounded-lg bg-[#5C6AE0]/12 border border-[#5C6AE0]/25 flex items-center justify-center text-indigo-600 dark:text-[#8B97EE] ${
+                          useMobileSelfPip && mobileTab === 'split' ? 'max-md:hidden' : ''
+                        }`}
+                      >
                         <Users className="w-5 h-5 sm:w-6 sm:h-6" />
                       </div>
                       <div>
@@ -1713,9 +1855,28 @@ export const WebRTCRoom: React.FC<WebRTCRoomProps> = ({
                   </div>
                 ) : null}
 
-                {/* Your Local Tile */}
-                <div className={isVideoFullscreen ? 'min-h-[180px] h-full' : stageConfig.tileWrapperClass}>
-                  {renderLocalTile(false)}
+                {/* Your Local Tile (WhatsApp-style small bottom-right PiP on mobile during active video) */}
+                <div
+                  data-testid="local-video-tile-wrapper"
+                  className={
+                    useMobileSelfPip
+                      ? `${
+                          isVideoFullscreen ? 'min-h-[180px] h-full' : stageConfig.tileWrapperClass
+                        } max-md:absolute max-md:right-3 max-md:z-30 max-md:min-h-0 max-md:rounded-2xl max-md:shadow-[0_10px_28px_rgba(0,0,0,0.65)] max-md:transition-[bottom] max-md:duration-200 ${
+                          isVideoFullscreen
+                            ? `${
+                                showFullscreenControls ? 'max-md:bottom-24' : 'max-md:bottom-4'
+                              } max-md:w-[104px] max-md:h-[144px]`
+                            : mobileTab === 'split'
+                              ? 'max-md:bottom-2.5 max-md:w-[88px] max-md:h-[118px]'
+                              : 'max-md:bottom-3 max-md:w-[104px] max-md:h-[144px]'
+                        }`
+                      : isVideoFullscreen
+                        ? 'min-h-[180px] h-full'
+                        : stageConfig.tileWrapperClass
+                  }
+                >
+                  {renderLocalTile(false, useMobileSelfPip)}
                 </div>
               </div>
             </div>

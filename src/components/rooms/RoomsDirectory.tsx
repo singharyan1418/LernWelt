@@ -24,7 +24,7 @@ import { createInitialsAvatarDataUri } from '../../data/teacherData';
 import {
   PersonalTeachersColumn,
   TeacherPaymentRequestAction
-} from '../teachers/PersonalTeachersView';
+} from '../teachers/PersonalTeachersColumn';
 import { localizeLanguageName, t } from '../../services/uiLocalization';
 import {
   buildRoomInviteUrl,
@@ -98,6 +98,7 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
   const [filterLevel, setFilterLevel] = useState<string>('all');
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [joinRoomCode, setJoinRoomCode] = useState('');
+  const [joinCodeError, setJoinCodeError] = useState<string | null>(null);
   const [copiedFriendLink, setCopiedFriendLink] = useState(false);
   const [heroImgError, setHeroImgError] = useState(false);
   const [failedRoomPhotos, setFailedRoomPhotos] = useState<Record<string, boolean>>({});
@@ -138,10 +139,12 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
     const normalizedCode = normalizeRoomJoinInput(joinRoomCode);
     if (!normalizedCode || isJoiningByCode) return;
 
+    setJoinCodeError(null);
     setIsJoiningByCode(true);
     try {
       const existingLocal = findRoomByCode(rooms, normalizedCode);
       if (existingLocal) {
+        setJoinCodeError(null);
         onSelectRoom(existingLocal);
         return;
       }
@@ -151,54 +154,23 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
         if (res.ok) {
           const data = await res.json();
           if (data?.room?.id) {
+            setJoinCodeError(null);
             onSelectRoom(data.room);
             return;
           }
         }
+        setJoinCodeError('Room does not exist. Please check the room code and try again.');
       } catch {
-        // Fall back to canonical room creation below if network lookup is unavailable
+        setJoinCodeError('Unable to verify that room code right now. Please try again.');
       }
-
-      const resolved = resolveRoomFromId(normalizedCode, rooms, selectedLanguage);
-      const adhocRoom: LanguageRoom = {
-        ...resolved,
-        id: normalizedCode,
-        title: `Room: ${normalizedCode}`,
-        subtitle: 'Live Cross-Device Audio & Video Call',
-        currentTopic: 'Free Conversation & Cross-Device Exchange',
-        levelRange: 'All Levels',
-        activeLearnersCount: 1,
-        activeNativesCount: 1,
-        roomKind: 'adhoc-code',
-        welcomeMessage: `Welcome to Room ${normalizedCode}! Join with audio or video to start exchanging.`,
-        suggestedPhrases: ['Hello, nice to meet you!', 'Can you hear me clearly?'],
-        host: {
-          id: userProfile.id,
-          name: userProfile.name,
-          avatarUrl: userProfile.avatarUrl,
-          country: userProfile.country || 'Global',
-          countryCode: '🌍',
-          nativeLanguage: userProfile.nativeLanguage || 'English',
-          learningLanguage: selectedLanguage.name,
-          learningLevel: 'B2',
-          rating: 5.0,
-          reviewCount: 1,
-          sessionsCompleted: 1,
-          isOnline: true,
-          interests: userProfile.interests || ['Language Exchange'],
-          bio: userProfile.bio || 'Practicing on LernWelt',
-          availability: 'Available Now',
-          verifiedNative: false
-        }
-      };
-      onCreateCustomRoom(adhocRoom);
     } finally {
       setIsJoiningByCode(false);
     }
   };
 
   const handleGenerateMobileCallLink = () => {
-    const roomCode = generateUniqueRoomCode();
+    setJoinCodeError(null);
+    const roomCode = generateUniqueRoomCode(rooms.map((r) => r.id));
     const link = buildRoomInviteUrl(window.location.origin, roomCode);
     navigator.clipboard
       .writeText(link)
@@ -220,6 +192,7 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
       activeLearnersCount: 1,
       activeNativesCount: 1,
       roomKind: 'instant-call',
+      createdByUserId: userProfile.id,
       welcomeMessage: `Connected! Share room code ${roomCode} or the copied invite link so anyone can join this room.`,
       suggestedPhrases: ['Hi! Glad we connected!', 'Can you see my video and hear me clearly?'],
       host: {
@@ -268,7 +241,7 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
     const langMeta = langFlags[newRoomLang] || { flag: '🌐', code: 'custom' };
 
     const createdRoom: LanguageRoom = {
-      id: generateUniqueRoomCode(),
+      id: generateUniqueRoomCode(rooms.map((r) => r.id)),
       languageCode: langMeta.code,
       languageName: newRoomLang,
       flag: langMeta.flag,
@@ -297,6 +270,7 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
       activeNativesCount: 1,
       levelRange: `${newRoomLevel} – C1`,
       roomKind: 'create-room',
+      createdByUserId: userProfile.id,
       welcomeMessage: `Welcome to ${newRoomTitle}! Join with audio or video to start exchanging in ${newRoomLang}.`,
       suggestedPhrases: [
         `Hello! Welcome to our ${newRoomLang} practice session.`,
@@ -315,19 +289,31 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6 w-full max-w-full min-w-0">
       {/* Large Photographic Welcome Banner */}
       <motion.section
-        initial={{ opacity: 0, y: 10 }}
+        initial={false}
         animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.25 }}
         className="relative rounded-2xl overflow-hidden border border-slate-200 dark:border-[#293342] bg-[#10151D] shadow-sm dark:shadow-[0_12px_32px_-16px_rgba(0,0,0,0.7)]"
       >
         {!heroImgError ? (
-          <img
-            src={countryMonument.imageUrl}
-            alt={countryMonument.alt}
-            referrerPolicy="no-referrer"
-            onError={() => setHeroImgError(true)}
-            className="block w-full h-auto"
-          />
+          <picture className="block w-full">
+            {countryMonument.imageUrl === '/assets/aistudio/hero_monuments_1440.webp' && (
+              <source
+                media="(max-width: 767px)"
+                srcSet="/assets/aistudio/hero_monuments_800.webp"
+                type="image/webp"
+              />
+            )}
+            <img
+              src={countryMonument.imageUrl}
+              alt={countryMonument.alt}
+              width={1440}
+              height={480}
+              fetchPriority="high"
+              decoding="sync"
+              referrerPolicy="no-referrer"
+              onError={() => setHeroImgError(true)}
+              className="block w-full h-auto aspect-[3/1] object-cover"
+            />
+          </picture>
         ) : (
           <div className="w-full h-[248px] bg-[#161D27]" />
         )}
@@ -383,23 +369,44 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
       {/* Cross-Device / Mobile Friend Quick Connect Bar */}
       <div className="bg-white dark:bg-[#161D27] border border-slate-200 dark:border-[#293342] rounded-xl p-3.5 sm:p-4 shadow-xs dark:shadow-none">
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-          <form onSubmit={handleJoinByCode} className="flex items-center gap-2 flex-1 max-w-md">
-            <input
-              type="text"
-              value={joinRoomCode}
-              onChange={(e) => setJoinRoomCode(e.target.value)}
-              placeholder={t('rooms.enterCodePlaceholder', uiLang)}
-              aria-label={t('rooms.enterCodePlaceholder', uiLang)}
-              className="bg-slate-50 dark:bg-[#10151D] border border-slate-300 dark:border-[#293342] focus:border-[#6485F5] rounded-lg px-3.5 py-2 text-xs text-slate-900 dark:text-[#F0F2F5] placeholder-slate-400 dark:placeholder-[#9BA6B2] focus:outline-none w-full transition-colors"
-            />
-            <button
-              type="submit"
-              disabled={isJoiningByCode || !joinRoomCode.trim()}
-              className="px-3.5 py-2 rounded-lg bg-slate-100 dark:bg-[#1B2430] hover:bg-slate-200 dark:hover:bg-[#232F3F] disabled:opacity-60 text-slate-800 dark:text-[#F0F2F5] font-medium text-xs border border-slate-300 dark:border-[#293342] transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
-            >
-              {t('rooms.joinCode', uiLang)}
-            </button>
-          </form>
+          <div className="flex-1 max-w-md space-y-1.5">
+            <form onSubmit={handleJoinByCode} className="flex items-center gap-2">
+              <input
+                type="text"
+                data-testid="join-room-code-input"
+                value={joinRoomCode}
+                onChange={(e) => {
+                  setJoinRoomCode(e.target.value);
+                  if (joinCodeError) setJoinCodeError(null);
+                }}
+                placeholder={t('rooms.enterCodePlaceholder', uiLang)}
+                aria-label={t('rooms.enterCodePlaceholder', uiLang)}
+                aria-invalid={joinCodeError ? 'true' : 'false'}
+                className={`bg-slate-50 dark:bg-[#10151D] border ${
+                  joinCodeError
+                    ? 'border-rose-500 focus:border-rose-500'
+                    : 'border-slate-300 dark:border-[#293342] focus:border-[#6485F5]'
+                } rounded-lg px-3.5 py-2 text-xs text-slate-900 dark:text-[#F0F2F5] placeholder-slate-400 dark:placeholder-[#9BA6B2] focus:outline-none w-full transition-colors`}
+              />
+              <button
+                type="submit"
+                data-testid="join-room-code-submit"
+                disabled={isJoiningByCode || !joinRoomCode.trim()}
+                className="px-3.5 py-2 rounded-lg bg-slate-100 dark:bg-[#1B2430] hover:bg-slate-200 dark:hover:bg-[#232F3F] disabled:opacity-60 text-slate-800 dark:text-[#F0F2F5] font-medium text-xs border border-slate-300 dark:border-[#293342] transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
+              >
+                {t('rooms.joinCode', uiLang)}
+              </button>
+            </form>
+            {joinCodeError && (
+              <p
+                role="alert"
+                data-testid="join-room-code-error"
+                className="text-[11px] font-medium text-rose-600 dark:text-rose-400"
+              >
+                {joinCodeError}
+              </p>
+            )}
+          </div>
 
           <button
             type="button"
@@ -492,27 +499,41 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
               {filteredRooms.map((room, idx) => {
                 const hostFallback = createInitialsAvatarDataUri(room.host.name, '#6485F5');
                 const countryPhoto = BRAND_IMAGES.roomPhotos[room.languageCode] || STUDY_HUB_HERO_IMAGE;
+                const countryPhotoMobile = BRAND_IMAGES.roomPhotosMobile[room.languageCode];
                 const photoFailed = Boolean(failedRoomPhotos[room.id]);
                 return (
                   <motion.div
                     key={room.id}
-                    initial={{ opacity: 0, y: 8 }}
+                    initial={idx < 2 ? false : { opacity: 0, y: 8 }}
                     animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.2, delay: Math.min(idx * 0.025, 0.15) }}
+                    transition={{ duration: 0.18, delay: idx < 2 ? 0 : Math.min((idx - 2) * 0.025, 0.12) }}
                     className="group relative rounded-xl overflow-hidden bg-white dark:bg-[#161D27] hover:bg-slate-50/70 dark:hover:bg-[#1B2430] border border-slate-200 dark:border-[#293342] hover:border-slate-300 dark:hover:border-[#3A475C] flex flex-col justify-between transition-colors shadow-xs dark:shadow-none h-full"
                   >
                     {/* Realistic Country Photography Header */}
                     <div className="relative h-36 w-full overflow-hidden bg-[#10151D] shrink-0">
                       {!photoFailed ? (
-                        <img
-                          src={countryPhoto}
-                          alt={`${room.languageName} — ${room.title}`}
-                          referrerPolicy="no-referrer"
-                          onError={() =>
-                            setFailedRoomPhotos((prev) => ({ ...prev, [room.id]: true }))
-                          }
-                          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                        />
+                        <picture className="block w-full h-full">
+                          {countryPhotoMobile && (
+                            <source
+                              media="(max-width: 767px)"
+                              srcSet={countryPhotoMobile}
+                              type="image/webp"
+                            />
+                          )}
+                          <img
+                            src={countryPhoto}
+                            alt={`${room.languageName} — ${room.title}`}
+                            width={800}
+                            height={597}
+                            loading="lazy"
+                            decoding="async"
+                            referrerPolicy="no-referrer"
+                            onError={() =>
+                              setFailedRoomPhotos((prev) => ({ ...prev, [room.id]: true }))
+                            }
+                            className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                          />
+                        </picture>
                       ) : (
                         <div className="w-full h-full bg-gradient-to-br from-[#161D27] to-[#1B2430]" />
                       )}
@@ -548,6 +569,10 @@ export const RoomsDirectory: React.FC<RoomsDirectoryProps> = ({
                             <img
                               src={room.host.avatarUrl || hostFallback}
                               alt={room.host.name}
+                              width={32}
+                              height={32}
+                              loading="lazy"
+                              decoding="async"
                               referrerPolicy="no-referrer"
                               onError={(e) => {
                                 const img = e.currentTarget;

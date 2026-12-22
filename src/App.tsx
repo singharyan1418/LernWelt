@@ -1,26 +1,10 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react';
 import { DesktopSidebar, Navbar } from './components/navbar/Navbar';
-import { WebRTCRoom } from './components/video/WebRTCRoom';
-import { LanguageLab } from './components/practice/LanguageLab';
-import { VocabularyDeck } from './components/vocabulary/VocabularyDeck';
-import { EventCalendarView } from './components/calendar/EventCalendarView';
-import { ProfileView } from './components/profile/ProfileView';
-import { LanguageOnboardingModal } from './components/onboarding/LanguageOnboardingModal';
 import { RoomsDirectory } from './components/rooms/RoomsDirectory';
-import { StreakModal } from './components/streak/StreakModal';
 import { LoginInterface } from './components/auth/LoginInterface';
-import {
-  BookLessonModal,
-  PersonalTeachersView,
-  TeacherPaymentRequestAction
-} from './components/teachers/PersonalTeachersView';
-import { TeacherPaymentModal } from './components/teachers/TeacherPaymentModal';
-import { AICoachView } from './components/ai/AICoachView';
-import { VerifiedRandomConnect } from './components/random/VerifiedRandomConnect';
-import { GmailWorkspaceView } from './components/gmail/GmailWorkspaceView';
-import { GoogleTasksView } from './components/tasks/GoogleTasksView';
-import { IncomingCallModal } from './components/video/IncomingCallModal';
-import { NotificationDrawer } from './components/notifications/NotificationDrawer';
+import { BookLessonModal, type TeacherPaymentRequestAction } from './components/teachers/PersonalTeachersColumn';
+import { fetchWithTimeout } from './utils/fetchWithTimeout';
+import { markDashboardUsable, markFirstScreenVisible } from './utils/webVitals';
 import {
   AppNotification,
   PartnerConnectionRequest,
@@ -28,8 +12,65 @@ import {
   countUnreadNotifications,
   INITIAL_PARTNER_REQUESTS
 } from './services/notificationService';
-import { getGmailAccessToken, signInToGmail, signOutFromGmail } from './services/gmailService';
 import { realtimePresence, IncomingCallEvent, OnlineUser } from './services/realtimePresence';
+
+const WebRTCRoom = lazy(() =>
+  import('./components/video/WebRTCRoom').then((m) => ({ default: m.WebRTCRoom }))
+);
+const LanguageLab = lazy(() =>
+  import('./components/practice/LanguageLab').then((m) => ({ default: m.LanguageLab }))
+);
+const VocabularyDeck = lazy(() =>
+  import('./components/vocabulary/VocabularyDeck').then((m) => ({ default: m.VocabularyDeck }))
+);
+const EventCalendarView = lazy(() =>
+  import('./components/calendar/EventCalendarView').then((m) => ({ default: m.EventCalendarView }))
+);
+const ProfileView = lazy(() =>
+  import('./components/profile/ProfileView').then((m) => ({ default: m.ProfileView }))
+);
+const LanguageOnboardingModal = lazy(() =>
+  import('./components/onboarding/LanguageOnboardingModal').then((m) => ({ default: m.LanguageOnboardingModal }))
+);
+const StreakModal = lazy(() =>
+  import('./components/streak/StreakModal').then((m) => ({ default: m.StreakModal }))
+);
+const PersonalTeachersView = lazy(() =>
+  import('./components/teachers/PersonalTeachersView').then((m) => ({ default: m.PersonalTeachersView }))
+);
+const TeacherPaymentModal = lazy(() =>
+  import('./components/teachers/TeacherPaymentModal').then((m) => ({ default: m.TeacherPaymentModal }))
+);
+const AICoachView = lazy(() =>
+  import('./components/ai/AICoachView').then((m) => ({ default: m.AICoachView }))
+);
+const VerifiedRandomConnect = lazy(() =>
+  import('./components/random/VerifiedRandomConnect').then((m) => ({ default: m.VerifiedRandomConnect }))
+);
+const GmailWorkspaceView = lazy(() =>
+  import('./components/gmail/GmailWorkspaceView').then((m) => ({ default: m.GmailWorkspaceView }))
+);
+const GoogleTasksView = lazy(() =>
+  import('./components/tasks/GoogleTasksView').then((m) => ({ default: m.GoogleTasksView }))
+);
+const IncomingCallModal = lazy(() =>
+  import('./components/video/IncomingCallModal').then((m) => ({ default: m.IncomingCallModal }))
+);
+const NotificationDrawer = lazy(() =>
+  import('./components/notifications/NotificationDrawer').then((m) => ({ default: m.NotificationDrawer }))
+);
+
+function ViewFallback() {
+  return (
+    <div
+      className="flex items-center justify-center w-full py-20 text-slate-500 dark:text-[#9BA6B2]"
+      role="status"
+      aria-live="polite"
+    >
+      <div className="w-6 h-6 rounded-full border-2 border-[#6485F5]/30 border-t-[#6485F5] animate-spin" />
+    </div>
+  );
+}
 import { initializeRealUserStreak, performDailyCheckIn, recordDrillCompletion } from './services/streakService';
 import {
   PersistedLearningStats,
@@ -44,6 +85,8 @@ import {
 } from './services/learningStatsService';
 import {
   filterDirectoryVisibleRooms,
+  findRoomByCode,
+  generateUniqueRoomCode,
   isDirectoryVisibleRoom,
   resolveRoomFromId
 } from './services/roomSessionUtils';
@@ -606,7 +649,7 @@ export default function App() {
     return countUnreadNotifications(notifications);
   }, [notifications]);
 
-  // Sync verified session with server auth store & initialize cross-device WebSocket presence
+  // Sync verified session with server auth store & defer cross-device WebSocket presence until browser is idle
   useEffect(() => {
     realtimePresence.setTeacherSyncCallbacks({
       onTeacherCreated: (teacher) => {
@@ -618,20 +661,52 @@ export default function App() {
     });
 
     const activeUser = latestUserProfileRef.current;
-    if (isLoggedIn && activeUser) {
-      if (activeUser.isVerified && activeUser.verifiedId) {
-        fetch('/api/auth/sync-verified-session', {
+    if (!isLoggedIn || !activeUser) {
+      return () => {
+        realtimePresence.cleanup();
+      };
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let idleHandle: number | null = null;
+
+    if (activeUser.isVerified && activeUser.verifiedId) {
+      fetchWithTimeout(
+        '/api/auth/sync-verified-session',
+        {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ user: activeUser })
-        }).catch(() => {});
-      }
+          body: JSON.stringify({ user: activeUser }),
+          signal: controller.signal
+        },
+        8000
+      ).catch(() => {});
+    }
 
+    const startPresence = () => {
+      if (cancelled) return;
       realtimePresence.init(activeUser, (call) => {
         setIncomingCall(call);
       });
+    };
+
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      idleHandle = (window as Window & {
+        requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number;
+      }).requestIdleCallback(startPresence, { timeout: 1200 });
+    } else {
+      idleTimer = setTimeout(startPresence, 750);
     }
+
     return () => {
+      cancelled = true;
+      controller.abort();
+      if (idleTimer !== null) clearTimeout(idleTimer);
+      if (idleHandle !== null && typeof window !== 'undefined' && 'cancelIdleCallback' in window) {
+        (window as Window & { cancelIdleCallback: (id: number) => void }).cancelIdleCallback(idleHandle);
+      }
       realtimePresence.cleanup();
     };
   }, [
@@ -639,10 +714,16 @@ export default function App() {
     userProfile.id,
     userProfile.verifiedId,
     userProfile.name,
-    userProfile.email,
-    userProfile.nativeLanguage,
-    selectedLanguage.code
+    userProfile.email
   ]);
+
+  // Mark privacy-safe first-screen & post-login dashboard usability timings
+  useEffect(() => {
+    markFirstScreenVisible();
+    if (isLoggedIn) {
+      markDashboardUsable();
+    }
+  }, [isLoggedIn]);
 
   // Debounced sync of authentic learning stats & vocabulary to backend isolated per Learner ID
   useEffect(() => {
@@ -691,7 +772,8 @@ export default function App() {
     if (userProfile.id) qs.set('userId', userProfile.id);
     if (userProfile.email) qs.set('email', userProfile.email);
 
-    fetch(`/api/auth/profile?${qs.toString()}`)
+    const controller = new AbortController();
+    fetchWithTimeout(`/api/auth/profile?${qs.toString()}`, { signal: controller.signal }, 8000)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         const srv = data?.profile;
@@ -771,20 +853,76 @@ export default function App() {
         }
       })
       .catch(() => {});
+    return () => controller.abort();
   }, [isLoggedIn, isAutostart, userProfile.id, userProfile.email]);
 
-  // Sync public directory rooms ("Create Room"), personal teachers, and 1-on-1 lesson bookings from server
-  useEffect(() => {
-    fetch('/api/rooms')
-      .then((res) => res.json())
+  const teachersHydratedRef = useRef(false);
+  const teacherAccessHydratedForRef = useRef<string | null>(null);
+
+  const loadPersonalTeachersData = useCallback(() => {
+    if (teachersHydratedRef.current) return;
+    teachersHydratedRef.current = true;
+    fetchWithTimeout('/api/teachers', {}, 8000)
+      .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
+        if (!data) return;
+        if (Array.isArray(data.teachers) && data.teachers.length > 0) {
+          setPersonalTeachers((prev) => mergePersonalTeachers(prev, data.teachers));
+        }
+        if (Array.isArray(data.bookings) && data.bookings.length > 0) {
+          setTeacherBookings((prev) => mergeTeacherBookings(prev, data.bookings));
+        }
+      })
+      .catch(() => {
+        teachersHydratedRef.current = false;
+      });
+  }, []);
+
+  const loadTeacherAccessData = useCallback((userId: string, email?: string) => {
+    if (!userId) return;
+    const cacheKey = `${userId}:${email || ''}`;
+    if (teacherAccessHydratedForRef.current === cacheKey) return;
+    teacherAccessHydratedForRef.current = cacheKey;
+
+    const qs = new URLSearchParams({
+      userId,
+      ...(email ? { email } : {})
+    });
+    fetchWithTimeout(`/api/teachers/access?${qs.toString()}`, {}, 8000)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && Array.isArray(data.passes)) {
+          const serverPasses = normalizeTeacherAccessPassList(data.passes);
+          saveStoredTeacherAccessPasses(userId, serverPasses);
+          setTeacherAccessPasses(serverPasses);
+        }
+      })
+      .catch(() => {
+        teacherAccessHydratedForRef.current = null;
+      });
+  }, []);
+
+  const roomsHydratedRef = useRef(false);
+
+  // Sync public directory rooms ("Create Room") only when authenticated or resolving a ?room= deep link
+  useEffect(() => {
+    if (!isLoggedIn && !initialRoomParam) return;
+    if (roomsHydratedRef.current) return;
+    roomsHydratedRef.current = true;
+
+    const controller = new AbortController();
+    fetchWithTimeout('/api/rooms', { signal: controller.signal }, 8000)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!data) return;
         if (Array.isArray(data.rooms) && data.rooms.length > 0) {
           const directoryRooms = filterDirectoryVisibleRooms(data.rooms);
           if (directoryRooms.length > 0) {
             setRoomsList((prev) => {
               const existingIds = new Set(prev.map((r) => r.id));
               const newRooms = directoryRooms.filter((r) => !existingIds.has(r.id));
-              return newRooms.length > 0 ? [...newRooms, ...prev] : prev;
+              // Append custom rooms so initial above-the-fold cards never shift (prevents CLS)
+              return newRooms.length > 0 ? [...prev, ...newRooms] : prev;
             });
           }
           if (initialRoomParam) {
@@ -808,11 +946,13 @@ export default function App() {
           }
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        roomsHydratedRef.current = false;
+      });
 
     if (
       initialRoomParam &&
-      !LANGUAGE_ROOMS.some((r) => r.id === initialRoomParam) &&
+      !findRoomByCode(LANGUAGE_ROOMS, initialRoomParam) &&
       (!isTeacherClassroomRoomId(initialRoomParam) ||
         hasActiveAccessForTeacher(
           readStoredTeacherAccessPasses(latestUserProfileRef.current.id),
@@ -822,27 +962,43 @@ export default function App() {
           )
         ))
     ) {
-      fetch(`/api/rooms/${encodeURIComponent(initialRoomParam)}`)
-        .then((res) => res.json())
+      fetchWithTimeout(`/api/rooms/${encodeURIComponent(initialRoomParam)}`, { signal: controller.signal }, 8000)
+        .then(async (res) => {
+          if (!res.ok) return null;
+          return res.json();
+        })
         .then((data) => {
           if (data && data.room && data.room.id) {
             setCurrentRoom(data.room);
+            const lang = SUPPORTED_LANGUAGES.find((l) => l.code === data.room.languageCode);
+            if (lang) setSelectedLanguage(lang);
+            setActiveTab('chat-room');
+            setInitialChatOpen(false);
+            setIsInsideRoom(true);
+          } else {
+            setIsInsideRoom(false);
+            try {
+              const cleanedUrl = new URL(window.location.href);
+              cleanedUrl.searchParams.delete('room');
+              window.history.replaceState({}, '', cleanedUrl.pathname + cleanedUrl.search);
+            } catch {}
+            showToast('Room does not exist. Please check the room code.');
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          setIsInsideRoom(false);
+          showToast('Room does not exist. Please check the room code.');
+        });
     }
 
-    fetch('/api/teachers')
-      .then((res) => res.json())
-      .then((data) => {
-        if (Array.isArray(data.teachers) && data.teachers.length > 0) {
-          setPersonalTeachers((prev) => mergePersonalTeachers(prev, data.teachers));
-        }
-        if (Array.isArray(data.bookings) && data.bookings.length > 0) {
-          setTeacherBookings((prev) => mergeTeacherBookings(prev, data.bookings));
-        }
-      })
-      .catch(() => {});
+    return () => controller.abort();
+  }, [isLoggedIn]);
+
+  // Re-check room param parsing once (URL deep link handling)
+  useEffect(() => {
+    if (initialRoomParam && isTeacherClassroomRoomId(initialRoomParam)) {
+      loadPersonalTeachersData();
+    }
 
     try {
       const params = new URLSearchParams(window.location.search);
@@ -887,13 +1043,18 @@ export default function App() {
           });
           setIsTeacherPaymentModalOpen(true);
         } else {
-          const resolved = resolveRoomFromId(roomParam, LANGUAGE_ROOMS, SUPPORTED_LANGUAGES[0]);
-          setCurrentRoom(resolved);
-          const lang = SUPPORTED_LANGUAGES.find((l) => l.code === resolved.languageCode);
-          if (lang) setSelectedLanguage(lang);
-          setActiveTab('chat-room');
-          setInitialChatOpen(false);
-          setIsInsideRoom(true);
+          const matchedBuiltin = findRoomByCode(LANGUAGE_ROOMS, roomParam);
+          if (matchedBuiltin) {
+            setCurrentRoom(matchedBuiltin);
+            const lang = SUPPORTED_LANGUAGES.find((l) => l.code === matchedBuiltin.languageCode);
+            if (lang) setSelectedLanguage(lang);
+            setActiveTab('chat-room');
+            setInitialChatOpen(false);
+            setIsInsideRoom(true);
+          } else {
+            // Non-builtin room code is verified by /api/rooms/:id lookup above; never fabricate a new room here
+            setIsInsideRoom(false);
+          }
         }
       }
     } catch {
@@ -901,27 +1062,42 @@ export default function App() {
     }
   }, []);
 
-  // Hydrate per-teacher ₹999 monthly Teacher Access Passes from server & localStorage per learner account
+  // Immediately hydrate cached per-teacher passes from localStorage per learner account
   useEffect(() => {
     if (!userProfile.id) return;
     const cached = readStoredTeacherAccessPasses(userProfile.id);
     setTeacherAccessPasses(cached);
-
-    const qs = new URLSearchParams({
-      userId: userProfile.id,
-      ...(userProfile.email ? { email: userProfile.email } : {})
-    });
-    fetch(`/api/teachers/access?${qs.toString()}`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data && Array.isArray(data.passes)) {
-          const serverPasses = normalizeTeacherAccessPassList(data.passes);
-          saveStoredTeacherAccessPasses(userProfile.id, serverPasses);
-          setTeacherAccessPasses(serverPasses);
-        }
-      })
-      .catch(() => {});
+    teacherAccessHydratedForRef.current = null;
   }, [userProfile.id, userProfile.email]);
+
+  // Lazily fetch teachers, bookings, and access passes when secondary sections open
+  useEffect(() => {
+    const needsTeachers =
+      activeTab === 'teachers' ||
+      activeTab === 'events-calendar' ||
+      activeTab === 'events-games' ||
+      isTeacherPaymentModalOpen ||
+      Boolean(postPaymentBookingTeacher) ||
+      isNotificationDrawerOpen ||
+      (isInsideRoom && isTeacherClassroomRoomId(currentRoom.id));
+
+    if (!needsTeachers) return;
+    loadPersonalTeachersData();
+    if (userProfile.id) {
+      loadTeacherAccessData(userProfile.id, userProfile.email);
+    }
+  }, [
+    activeTab,
+    isTeacherPaymentModalOpen,
+    postPaymentBookingTeacher,
+    isNotificationDrawerOpen,
+    isInsideRoom,
+    currentRoom.id,
+    userProfile.id,
+    userProfile.email,
+    loadPersonalTeachersData,
+    loadTeacherAccessData
+  ]);
 
   // Periodically check per-teacher pass expiry while app stays open
   useEffect(() => {
@@ -1069,7 +1245,9 @@ export default function App() {
     setIsTeacherPaymentModalOpen(false);
     setPendingTeacherAction(null);
     setUserProfile((prev) => sanitizeToRealStatsProfile({ ...prev, statsSource: undefined, isVerified: false, verifiedId: undefined }, []));
-    signOutFromGmail().catch(() => {});
+    import('./services/gmailService')
+      .then((m) => m.signOutFromGmail())
+      .catch(() => {});
     realtimePresence.cleanup();
     setIsLoggedIn(false);
     showToast(t('toast.signedOut', uiLang));
@@ -1107,7 +1285,7 @@ export default function App() {
   };
 
   const handleDirectCallVerifiedPeer = (peer: OnlineUser, mode: 'video' | 'audio') => {
-    const privateRoomId = `verified_call_${Date.now()}`;
+    const privateRoomId = generateUniqueRoomCode(roomsList.map((r) => r.id));
     const callRoom: LanguageRoom = {
       id: privateRoomId,
       languageCode: selectedLanguage.code,
@@ -1120,6 +1298,7 @@ export default function App() {
       activeLearnersCount: 2,
       activeNativesCount: 2,
       roomKind: 'direct-call',
+      createdByUserId: userProfile.id,
       welcomeMessage: `Connected in private verified room with ${peer.name}!`,
       suggestedPhrases: ['Hi! Can you hear and see me clearly?', 'Feel free to share your screen anytime!'],
       host: {
@@ -1312,7 +1491,24 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       keepalive: true,
       body: JSON.stringify({ room })
-    }).catch(() => {});
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.room?.id && data.room.id !== room.id) {
+          const savedRoom: LanguageRoom = data.room;
+          if (isDirectoryVisibleRoom(savedRoom)) {
+            setRoomsList((prev) =>
+              prev.map((r) => (r.id === room.id ? savedRoom : r))
+            );
+          }
+          setCurrentRoom(savedRoom);
+          try {
+            const nextUrl = buildUrlWithParams({ room: savedRoom.id, tab: 'chat-room' });
+            window.history.replaceState({}, '', nextUrl);
+          } catch {}
+        }
+      })
+      .catch(() => {});
 
     try {
       const nextUrl = buildUrlWithParams({ room: room.id, tab: 'chat-room' });
@@ -1722,6 +1918,7 @@ export default function App() {
   const handleSubmitTeacherApplication = async (
     input: TeacherApplicationInput
   ): Promise<TeacherApplicationSubmitResult> => {
+    const { getGmailAccessToken } = await import('./services/gmailService');
     const token = getGmailAccessToken();
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (token) {
@@ -1755,6 +1952,7 @@ export default function App() {
   const handleSendTeacherApplicationViaGmail = async (
     applicationId: string
   ): Promise<TeacherApplicationSubmitResult> => {
+    const { getGmailAccessToken, signInToGmail } = await import('./services/gmailService');
     let token = getGmailAccessToken();
     if (!token) {
       const authResult = await signInToGmail();
@@ -2056,98 +2254,118 @@ export default function App() {
         onLogout={handleLogout}
       />
 
-      <NotificationDrawer
-        isOpen={isNotificationDrawerOpen}
-        onClose={() => setIsNotificationDrawerOpen(false)}
-        notifications={notifications}
-        unreadCount={unreadNotificationCount}
-        nativeLanguage={userProfile.nativeLanguage}
-        onMarkAllAsRead={handleMarkAllNotificationsRead}
-        onMarkAsRead={handleMarkNotificationRead}
-        onDismiss={handleDismissNotification}
-        onAcceptPartnerRequest={handleAcceptPartnerRequest}
-        onDeclinePartnerRequest={handleDeclinePartnerRequest}
-        onActionClick={handleNotificationAction}
-      />
-
-      {showOnboarding && (
-        <LanguageOnboardingModal
-          nativeLanguage={userProfile.nativeLanguage}
-          onComplete={handleOnboardingComplete}
-        />
+      {isNotificationDrawerOpen && (
+        <Suspense fallback={null}>
+          <NotificationDrawer
+            isOpen={isNotificationDrawerOpen}
+            onClose={() => setIsNotificationDrawerOpen(false)}
+            onBackToHome={() => {
+              setIsNotificationDrawerOpen(false);
+              handleNavigateWorkspaceTab('chat-room');
+            }}
+            notifications={notifications}
+            unreadCount={unreadNotificationCount}
+            nativeLanguage={userProfile.nativeLanguage}
+            onMarkAllAsRead={handleMarkAllNotificationsRead}
+            onMarkAsRead={handleMarkNotificationRead}
+            onDismiss={handleDismissNotification}
+            onAcceptPartnerRequest={handleAcceptPartnerRequest}
+            onDeclinePartnerRequest={handleDeclinePartnerRequest}
+            onActionClick={handleNotificationAction}
+          />
+        </Suspense>
       )}
 
-      <StreakModal
-        isOpen={isStreakModalOpen}
-        onClose={() => setIsStreakModalOpen(false)}
-        userProfile={userProfile}
-        onCheckInToday={handleCheckInToday}
-        onEnterPracticeRoom={() => {
-          setIsStreakModalOpen(false);
-          setInitialChatOpen(false);
-          setActiveTab('chat-room');
-          setIsInsideRoom(true);
-        }}
-      />
+      {showOnboarding && (
+        <Suspense fallback={null}>
+          <LanguageOnboardingModal
+            nativeLanguage={userProfile.nativeLanguage}
+            onComplete={handleOnboardingComplete}
+          />
+        </Suspense>
+      )}
+
+      {isStreakModalOpen && (
+        <Suspense fallback={null}>
+          <StreakModal
+            isOpen={isStreakModalOpen}
+            onClose={() => setIsStreakModalOpen(false)}
+            userProfile={userProfile}
+            onCheckInToday={handleCheckInToday}
+            onEnterPracticeRoom={() => {
+              setIsStreakModalOpen(false);
+              setInitialChatOpen(false);
+              setActiveTab('chat-room');
+              setIsInsideRoom(true);
+            }}
+          />
+        </Suspense>
+      )}
 
       {incomingCall && (
-        <IncomingCallModal
-          incomingCall={incomingCall}
-          nativeLanguage={userProfile.nativeLanguage}
-          onAccept={handleAcceptIncomingCall}
-          onDecline={handleDeclineIncomingCall}
-        />
+        <Suspense fallback={null}>
+          <IncomingCallModal
+            incomingCall={incomingCall}
+            nativeLanguage={userProfile.nativeLanguage}
+            onAccept={handleAcceptIncomingCall}
+            onDecline={handleDeclineIncomingCall}
+          />
+        </Suspense>
       )}
 
       {isTeacherPaymentModalOpen && (
-        <TeacherPaymentModal
-          userProfile={userProfile}
-          targetTeacher={
-            pendingTeacherAction && 'teacher' in pendingTeacherAction
-              ? pendingTeacherAction.teacher
-              : undefined
-          }
-          onClose={() => {
-            setIsTeacherPaymentModalOpen(false);
-            setPendingTeacherAction(null);
-          }}
-          onPaymentSuccess={(pass) => {
-            const updatedPasses = saveStoredTeacherAccessPass(pass);
-            setTeacherAccessPasses(updatedPasses);
-            setIsTeacherPaymentModalOpen(false);
-            const actionToRun = pendingTeacherAction;
-            setPendingTeacherAction(null);
-
-            showToast(
-              t('teachers.payUnlockedToast', userProfile.nativeLanguage, {
-                name: pass.teacherName || 'teacher',
-                date: formatTeacherPassDate(pass.expiresAt, userProfile.nativeLanguage)
-              })
-            );
-
-            if (!actionToRun) return;
-            if (actionToRun.type === 'enter-room') {
-              if (actionToRun.teacher) {
-                enterTeacherClassroomAuthorized(actionToRun.teacher);
-              } else if (actionToRun.roomId) {
-                joinCalendarEventRoomAuthorized(actionToRun.roomId);
-              }
-            } else if (actionToRun.type === 'book-lesson' && actionToRun.teacher) {
-              setPostPaymentBookingTeacher(actionToRun.teacher);
-            } else if (actionToRun.type === 'join-calendar-room') {
-              joinCalendarEventRoomAuthorized(actionToRun.roomId, actionToRun.event);
+        <Suspense fallback={null}>
+          <TeacherPaymentModal
+            userProfile={userProfile}
+            targetTeacher={
+              pendingTeacherAction && 'teacher' in pendingTeacherAction
+                ? pendingTeacherAction.teacher
+                : undefined
             }
-          }}
-        />
+            onClose={() => {
+              setIsTeacherPaymentModalOpen(false);
+              setPendingTeacherAction(null);
+            }}
+            onPaymentSuccess={(pass) => {
+              const updatedPasses = saveStoredTeacherAccessPass(pass);
+              setTeacherAccessPasses(updatedPasses);
+              setIsTeacherPaymentModalOpen(false);
+              const actionToRun = pendingTeacherAction;
+              setPendingTeacherAction(null);
+
+              showToast(
+                t('teachers.payUnlockedToast', userProfile.nativeLanguage, {
+                  name: pass.teacherName || 'teacher',
+                  date: formatTeacherPassDate(pass.expiresAt, userProfile.nativeLanguage)
+                })
+              );
+
+              if (!actionToRun) return;
+              if (actionToRun.type === 'enter-room') {
+                if (actionToRun.teacher) {
+                  enterTeacherClassroomAuthorized(actionToRun.teacher);
+                } else if (actionToRun.roomId) {
+                  joinCalendarEventRoomAuthorized(actionToRun.roomId);
+                }
+              } else if (actionToRun.type === 'book-lesson' && actionToRun.teacher) {
+                setPostPaymentBookingTeacher(actionToRun.teacher);
+              } else if (actionToRun.type === 'join-calendar-room') {
+                joinCalendarEventRoomAuthorized(actionToRun.roomId, actionToRun.event);
+              }
+            }}
+          />
+        </Suspense>
       )}
 
       {postPaymentBookingTeacher && (
-        <BookLessonModal
-          teacher={postPaymentBookingTeacher}
-          userProfile={userProfile}
-          onClose={() => setPostPaymentBookingTeacher(null)}
-          onConfirmBooking={handleBookTeacherSession}
-        />
+        <Suspense fallback={null}>
+          <BookLessonModal
+            teacher={postPaymentBookingTeacher}
+            userProfile={userProfile}
+            onClose={() => setPostPaymentBookingTeacher(null)}
+            onConfirmBooking={handleBookTeacherSession}
+          />
+        </Suspense>
       )}
 
       {/* Main Body Content */}
@@ -2186,6 +2404,7 @@ export default function App() {
           />
         )}
 
+        <Suspense fallback={<ViewFallback />}>
         {/* Verified Random Connect: Random Audio/Video Call + Screen Share + Personal Chat for Verified ID Users */}
         {activeTab === 'random-connect' && (
           <VerifiedRandomConnect
@@ -2327,6 +2546,13 @@ export default function App() {
                   window.history.replaceState({}, '', buildUrlWithParams({ tab: 'chat-room' }));
                 } catch {}
               }}
+              onRemovedFromRoom={(message) => {
+                setIsInsideRoom(false);
+                try {
+                  window.history.replaceState({}, '', buildUrlWithParams({ tab: 'chat-room' }));
+                } catch {}
+                showToast(message);
+              }}
             />
           );
         })()}
@@ -2454,6 +2680,7 @@ export default function App() {
             }}
           />
         )}
+        </Suspense>
       </main>
       </div>
 

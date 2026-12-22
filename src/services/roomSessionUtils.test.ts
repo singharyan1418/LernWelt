@@ -38,6 +38,7 @@ import {
   computeReactionHorizontalOffset,
   upsertVideoReaction,
   pruneExpiredVideoReactions,
+  isUserRoomHost,
   RoomParticipantSummary
 } from './roomSessionUtils';
 import { LANGUAGE_ROOMS, SUPPORTED_LANGUAGES } from '../data/mockData';
@@ -452,6 +453,14 @@ test('generateUniqueRoomCode, getSixDigitRoomCode, normalizeRoomJoinInput, and f
 
   // Instant-call rooms remain excluded from the public Active Rooms directory
   assert.equal(isDirectoryVisibleRoom(sampleRooms[1]), false);
+
+  // Passing existing codes ensures newly generated room codes do not collide
+  const excluded = new Set(['482917', 'room-es', 'LW-7K4M9P2X']);
+  const uniqueCode = generateUniqueRoomCode(excluded);
+  assert.match(uniqueCode, /^\d{6}$/);
+  assert.notEqual(uniqueCode, '482917');
+  assert.notEqual(uniqueCode, getSixDigitRoomCode('room-es'));
+  assert.notEqual(uniqueCode, getSixDigitRoomCode('LW-7K4M9P2X'));
 });
 
 test('computeFullscreenVideoGridClass sizes local and remote participant video grid accurately', () => {
@@ -649,4 +658,25 @@ test('resolveRoomDirectoryLanguageFilter and filterDirectoryRooms show all chat 
   });
   assert.ok(levelFilteredAll.length >= 2);
   assert.ok(levelFilteredAll.every((r) => r.levelRange.toLowerCase().includes('a1')));
+});
+
+test('isUserRoomHost authorizes room creator via direct host id, prefixed host id, or createdByUserId', () => {
+  assert.equal(isUserRoomHost({ host: { id: 'usr_creator' } }, 'usr_creator'), true);
+  assert.equal(isUserRoomHost({ host: { id: 'host_usr_creator' } }, 'usr_creator'), true);
+  assert.equal(
+    isUserRoomHost({ host: { id: 'peer_callee' }, createdByUserId: 'usr_caller' }, 'usr_caller'),
+    true
+  );
+  assert.equal(
+    isUserRoomHost({ host: { id: 'peer_callee' }, createdByUserId: 'usr_caller' }, 'peer_callee'),
+    true
+  );
+
+  // Non-hosts and generic placeholder rooms are never granted host rights
+  assert.equal(isUserRoomHost({ host: { id: 'usr_creator' } }, 'usr_guest'), false);
+  assert.equal(isUserRoomHost({ host: { id: 'host_usr_creator' } }, 'usr_guest'), false);
+  assert.equal(isUserRoomHost({ host: { id: 'host_live_room' } }, 'live_room'), false);
+  assert.equal(isUserRoomHost({ host: { id: 'host_live_room' } }, 'host_live_room'), false);
+  assert.equal(isUserRoomHost(null, 'usr_creator'), false);
+  assert.equal(isUserRoomHost({ host: { id: 'usr_creator' } }, ''), false);
 });
